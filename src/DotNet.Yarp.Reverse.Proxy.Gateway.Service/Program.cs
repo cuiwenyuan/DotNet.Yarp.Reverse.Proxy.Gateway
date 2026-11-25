@@ -10,11 +10,13 @@ using DotNet.Yarp.Reverse.Proxy.Gateway.Service;
 //      在无控制台环境会直接抛异常，所以不能把它交给 Agent）；
 //   C. Agent 命令 —— -i/-u/-start/-stop/-restart/-status/-run/-s/-watch，交给 ServiceBase 处理。
 
-if (GatewayCommandLine.TryHandle(args)) return;
+// 本宿主自己接管传输层：Kestrel 监听端点与 TLS 证书来自 Gateway:Tls（IIS 宿主则交给 IIS）。
+StartupLog.EnsureUtf8WhenRedirected();
+if (GatewayCommandLine.TryHandle(args, validateTransport: true)) return;
 
 if (args.Length == 0)
 {
-    GatewayHostFactory.Build(Array.Empty<String>()).Run();
+    GatewayHostFactory.Build(Array.Empty<String>(), ownsTransport: true).Run();
     return;
 }
 

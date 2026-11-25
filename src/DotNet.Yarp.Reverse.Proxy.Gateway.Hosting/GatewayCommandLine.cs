@@ -13,7 +13,12 @@ namespace DotNet.Yarp.Reverse.Proxy.Gateway.Hosting;
 public static class GatewayCommandLine
 {
     /// <summary>处理工具型命令行模式。返回 true 表示已处理完毕，调用方应立即退出。</summary>
-    public static bool TryHandle(string[] args)
+    /// <param name="args">命令行参数。</param>
+    /// <param name="validateTransport">
+    /// --test-config 是否校验并真实加载 TLS 证书。Windows 服务宿主为 true（证书由本进程使用），
+    /// IIS 宿主为 false（TLS 由 IIS 终止）。
+    /// </param>
+    public static bool TryHandle(string[] args, Boolean validateTransport = false)
     {
         // (0) 配置预检模式（对应 nginx -t / GoReverseProxy --test-config）：
         //     dotnet <host>.dll --test-config
@@ -23,7 +28,9 @@ public static class GatewayCommandLine
             // 预检必须校验运维指定的同一份配置；原先固定读 BaseDirectory，
             // 导致 "--contentRoot <dir> --test-config" 出现"校验通过但实际配置非法"的假阴性。
             var configPath = ResolveConfigPath(args);
-            var ok = ConfigValidator.Validate(configPath, out var configError);
+            var ok = ConfigValidator.Validate(configPath, validateTransport, out var configError, out var warnings);
+            // 警告不影响退出码，但必须打出来：过期证书、配了却不生效的节点都属于"能启动但结果不符预期"。
+            foreach (var warning in warnings) Console.WriteLine("WARNING: " + warning);
             Console.WriteLine(ok ? "Configuration OK" : $"Configuration error: {configError}");
             // 校验失败必须以非零退出码返回，否则 CI 预检步骤（--test-config）形同虚设。
             if (!ok) Environment.ExitCode = 1;

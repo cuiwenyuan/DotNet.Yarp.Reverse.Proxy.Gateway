@@ -29,8 +29,23 @@ public static class ConfigValidator
         return services.BuildServiceProvider().GetRequiredService<IConfigValidator>();
     });
 
-    public static bool Validate(string configPath, out string? error)
+    public static bool Validate(string configPath, out string? error) =>
+        Validate(configPath, validateTls: false, out error, out _);
+
+    /// <summary>
+    /// 校验配置。
+    /// </summary>
+    /// <param name="configPath">appsettings.json 路径。</param>
+    /// <param name="validateTls">
+    /// 是否真正加载 TLS 证书。仅自管传输层的宿主（Windows 服务）为 true；
+    /// IIS 宿主只做语法校验，因为证书在那台机器上通常不存在、也不需要存在。
+    /// </param>
+    /// <param name="error">首个致命错误。</param>
+    /// <param name="warnings">非致命提示（证书过期、配置了但不生效的节点等）。</param>
+    public static bool Validate(string configPath, Boolean validateTls, out string? error, out IReadOnlyList<string> warnings)
     {
+        var notes = new List<string>();
+        warnings = notes;
         try
         {
             // 相对路径必须先转绝对：ConfigurationBuilder.SetBasePath 只接受绝对路径，
@@ -69,7 +84,8 @@ public static class ConfigValidator
                 ("Gateway:ConcurrencyLimit:MaxConcurrent", 1),
                 ("Gateway:Cache:MaxCacheEntries", 1),
                 ("Gateway:Retry:MaxRetries", 0),
-                ("Gateway:CircuitBreaker:FailureThreshold", 1)
+                ("Gateway:CircuitBreaker:FailureThreshold", 1),
+                ("Gateway:Shutdown:DrainSeconds", 0)
             };
             foreach (var (path, min) in numericSettings)
             {
@@ -81,6 +97,19 @@ public static class ConfigValidator
                     return false;
                 }
             }
+
+            // 排空窗口有上限：配置成 99999 会让服务在 SCM 的停止超时之后仍未退出，
+            // 表现为"停止服务卡住、最后被强杀"，比配置错误更难排查。
+            var drainRaw = config["Gateway:Shutdown:DrainSeconds"];
+            if (!String.IsNullOrEmpty(drainRaw)
+                && Int32.TryParse(drainRaw, out var drainSeconds)
+                && drainSeconds > ShutdownOptions.MaxDrainSeconds)
+            {
+                error = $"Invalid gateway setting Gateway:Shutdown:DrainSeconds='{drainRaw}' "
+                      + $"(must be <= {ShutdownOptions.MaxDrainSeconds})";
+                return false;
+            }
+
 
             // 2) 路由 / 集群 Id 唯一性
             var routeIds = config.GetSection("ReverseProxy:Routes").GetChildren().Select(c => c.Key).ToList();
@@ -198,6 +227,23 @@ public static class ConfigValidator
                     return false;
                 }
             }
+
+            // 6) 传输层：Kestrel 监听端点与 TLS 证书。
+            //    语法问题两个宿主都拦；证书能否加载只在"真正会用它的宿主"里校验。
+            var tls = config.GetSection("Gateway:Tls").Get<GatewayTlsOptions>() ?? new GatewayTlsOptions();
+            if (tls.Enabled && !validateTls)
+            {
+                notes.Add("Gateway:Tls is only used by the Windows Service host; under IIS the TLS is "
+                        + "terminated by IIS itself, so these endpoints are ignored here.");
+            }
+
+            if (!TlsConfigValidator.Validate(tls, Path.GetDirectoryName(configPath), validateTls, out error, out var tlsNotes))
+                return false;
+            notes.AddRange(tlsNotes);
+
+            if (drainRaw == "0")
+                notes.Add("Gateway:Shutdown:DrainSeconds=0 — the gateway stops immediately, in-flight requests and "
+                        + "long-lived connections (SSE/WebSocket/downloads) will be cut.");
 
             error = null;
             return true;

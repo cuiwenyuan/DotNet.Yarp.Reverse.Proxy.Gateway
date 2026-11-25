@@ -197,6 +197,11 @@ Set-Acl "C:\inetpub\wwwroot\gateway" $acl
 > 多证书同端口：勾选"需要服务器名称指示（SNI）"，即可在同一 IP:443 上为不同域名绑定不同证书，
 > 与"集中式证书"的按主机名匹配效果等价，但证书仍需逐个导入与绑定。
 
+> **注意：IIS 宿主会忽略 `appsettings.json` 里的 `Gateway:Tls` 节点**（TLS 由 IIS 终止），
+> `--test-config` 会给出明确警告。该节点只对 Windows 服务宿主生效，详见
+> [服务部署指南第 5 节](Windows-Service-Deployment.zh-CN.md)。两个宿主共用同一份配置文件，
+> 故这里不要填 TLS 端点。
+
 ### 5.2 方式二：集中式证书存储（Centralized Certificate Store, CCS）
 
 适合：托管大量站点、证书频繁自动续期（如 Let's Encrypt / ACME）、希望在多个 IIS 节点/Web 场间

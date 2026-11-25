@@ -57,11 +57,26 @@ Cost: `Gateway.Hosting` will depend on YARP while `Core` still will not — **th
 | Stage | Tasks | Acceptance |
 | --- | --- | --- |
 | **S1 host works** ✅ | ~~① Create `Gateway.Hosting`… ② switch `Gateway.Web`… ③ create `Gateway.Service`…~~ **All done (2026-11-24)**: `Hosting` owns the pipeline/validation/LB/CLI; `Web/Program.cs` is a 3-line shell; `Service` has the `ServiceBase` host, three-way entry split, `ContentRootPath=AppContext.BaseDirectory`, panel off | **Verified**: 3 TFMs build with 0 errors; 22/22 tests; both hosts pass `--test-config`; Web direct run serves `/`, `/health`, `/admin/status`, `/metrics`; Service no-arg run identical; the `-run` path proves `StartWork` starts Kestrel (listening on 18091); proxy chain `/api/probe` returns 200 after rewrite + LB + health-check failover |
-| **S2 production-ready** | ① Kestrel endpoints and TLS (prefer certificate-store `Subject`+`Store` over plaintext passwords) ② Configurable graceful-shutdown drain window (30 s default, aligned with `HostOptions.ShutdownTimeout`) ③ Low-privilege service account + directory ACL script ④ Install/uninstall scripts, publish artifact `gateway-service-<tfm>-v<version>.zip` ⑤ Docs `docs/Windows-Service-Deployment.{zh-CN,en}.md` + README sync | A full install → proxy → hot reload → stop → uninstall cycle on the target machine; `sc.exe failure` recovery actions verified |
+| **S2 production-ready** (partial) | ① Kestrel endpoints and TLS (certificate store `Subject`/`Thumbprint` first, pfx fallback, SNI) ✅ ② Configurable drain window `Gateway:Shutdown:DrainSeconds` (0–600, aligned with `HostOptions.ShutdownTimeout`) ✅ ③ Low-privilege service account + directory ACL script ④ Install/uninstall scripts and the `gateway-service-<tfm>-v<version>.zip` artifact ⑤ Docs + README sync ✅ | ①② verified (see progress); overall acceptance still needs a full install → proxy → hot reload → stop → uninstall cycle on the target machine plus `sc.exe failure` recovery |
 | **S3 validation** | ① Real SCM lifecycle (including power-loss/reboot recovery) ② Same-config IIS vs Service load test (small high-frequency + large transfers; RPS, p50/p99, CPU, working set) ③ Long-lived connection drain test | Load-test results written into the assessment; status upgraded from "assessed" to "verified" |
 
-**Progress**: S1 done (~1 person-day including the `Hosting` extraction and dual-host smoke); S2 ≈ 2 person-days
-(TLS, account ACLs, configurable drain, install script — docs already written); S3 depends on the load-test environment.
+**Progress**: S1 done (~1 person-day including the `Hosting` extraction and dual-host smoke).
+S2 items ①②⑤ are done:
+
+- **TLS (2026-11-25)**: new `Gateway:Tls` (`Enabled` + `Endpoints[]` with `Address`/`Port`/`Certificate`/`Sni`).
+  Certificate source is the **store first (`Subject` or `Thumbprint` + `StoreName`/`StoreLocation`), pfx as
+  fallback**, and the pfx password supports `${ENV}`. Certificates resolve at **Build time** (before
+  listening), and "private key reference present but unopenable" is a startup failure too; `--test-config`
+  really loads certificates on the service host. The IIS host ignores the node with a warning (IIS
+  terminates TLS). Verified: store certificate `CN=gw-e2e.local` handshakes, SNI `alt.gw.local` swaps the
+  certificate, and a connection without SNI falls back to the default.
+- **Drain window (2026-11-25)**: `Gateway:Shutdown:DrainSeconds` drives both `HostOptions.ShutdownTimeout`
+  and `StopWork`; it is read at stop time (hot reload applies), and precheck rejects values above 600.
+- Also fixed a real-world-only trap: redirected console output garbled Chinese (Windows code page 936);
+  it now switches to UTF-8 when output is redirected.
+
+Remaining: ③ service-account ACL script and ④ install/uninstall scripts (the artifact zip is already in CI).
+S3 depends on the load-test environment.
 
 ### 1.5 Four traps to read before implementing
 

@@ -9,8 +9,9 @@ same hosting logic on Windows, Linux and containers.
 >
 > Targets `net6.0` / `net8.0` / `net10.0` (examples use `net10.0`).
 >
-> **Status**: S1 (working host) is complete and smoke-tested. TLS endpoints, the service-account ACL
-> script and load testing from S2/S3 are still pending; those sections are marked "S2".
+> **Status**: S1 (working host) is complete and smoke-tested. From S2, **TLS endpoints (store first,
+> pfx fallback, SNI)** and the **configurable drain window** are implemented and verified end to end;
+> the service-account ACL script and load testing are still pending.
 
 ---
 
@@ -80,14 +81,22 @@ instances on one machine, give each a distinct name, directory and port.
 
 ---
 
-## 5. Listening address
+## 5. Listening address and HTTPS
 
-Standard ASP.NET Core precedence:
+Two modes, pick one:
+
+| Mode | Switch | Where the binding comes from |
+| --- | --- | --- |
+| Framework (default) | `Gateway:Tls:Enabled = false` | `--urls` → `ASPNETCORE_URLS` → default `http://localhost:5000` |
+| **Host owns transport** | `Gateway:Tls:Enabled = true` | **only `Gateway:Tls:Endpoints`**; `--urls` / `ASPNETCORE_URLS` are ignored (the startup log says so) |
+
+### 5.1 Framework mode (default, standard ASP.NET Core rules)
+
+Precedence:
 
 1. command line: `.\...Service.exe --urls "http://0.0.0.0:8080"`
 2. environment variable: `ASPNETCORE_URLS=http://0.0.0.0:8080`
-3. `Kestrel:Endpoints` in `appsettings.json`
-4. default `http://localhost:5000`
+3. default `http://localhost:5000`
 
 For production under SCM, set the variable at machine scope so the service process sees it:
 
@@ -98,11 +107,122 @@ For production under SCM, set the variable at machine scope so the service proce
 > `http://0.0.0.0:80` and IIS port 80 are **mutually exclusive**. See
 > [assessment section 4.2](Windows-Service-NewLifeAgent-Assessment.en.md).
 
-### 5.1 HTTPS (S2)
+### 5.2 Host-owned TLS: certificate store first, pfx as fallback
 
-No built-in certificate configuration yet. Interim options: terminate TLS on an upstream
-load balancer (recommended, gateway listens on 80), or add `Kestrel:Endpoints:Https` /
-a certificate-store lookup (`Certificate:Subject` + `Store`) yourself.
+`Gateway:Tls` lets the gateway listen on 443 and present the certificate itself — no IIS, no
+upstream load balancer needed:
+
+```json
+"Gateway": {
+  "Tls": {
+    "Enabled": true,
+    "Endpoints": [
+      {
+        "Name": "https",
+        "Address": "0.0.0.0",
+        "Port": 443,
+        "Certificate": {
+          "Subject": "CN=gw.example.com",
+          "StoreName": "My",
+          "StoreLocation": "LocalMachine"
+        },
+        "Sni": {
+          "api.example.com": {
+            "Subject": "CN=api.example.com",
+            "StoreName": "My",
+            "StoreLocation": "LocalMachine"
+          }
+        }
+      },
+      { "Name": "http", "Address": "0.0.0.0", "Port": 80 }
+    ]
+  }
+}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `Address` | IP literal, `*`, `0.0.0.0` (IPv4 only) or `::` (any IPv6, dual stack). **Host names are rejected.** |
+| `Port` | 1–65535. |
+| `Certificate` | Leave empty to make the endpoint plain HTTP. |
+| `Subject` | Subject match: `CN=gw.example.com` or a bare host name (matched against CN / SAN). |
+| `Thumbprint` | SHA-1 thumbprint (spaces allowed). The precise way to pin one certificate during rotation; wins over `Subject`. |
+| `StoreName` / `StoreLocation` | Defaults: `My` / `LocalMachine`. |
+| `PfxPath` / `PfxPassword` | File fallback. Relative paths resolve against the `appsettings.json` directory; the password supports `${ENV_NAME}`. |
+| `Sni` | Per-host certificates on one port, equivalent to nginx `server_name + ssl_certificate`; unmatched names fall back to `Certificate`. |
+
+**Source precedence**: if `Subject`/`Thumbprint` is set the store is queried; only when nothing
+matches and `PfxPath` exists does it fall back to the file — **and the fallback reason is logged**
+(no silent degradation). Neither configured → startup fails.
+
+**Never put a pfx password in the file**:
+
+```powershell
+[Environment]::SetEnvironmentVariable("GW_PFX_PASSWORD", "***", "Machine")
+```
+
+```json
+{ "PfxPath": "certs/gw.pfx", "PfxPassword": "${GW_PFX_PASSWORD}" }
+```
+
+A missing variable is a hard error naming the variable, instead of silently loading with an empty
+password (both cases produce the same unhelpful "password incorrect").
+
+**Rotation**: with the store approach, replace the same-named certificate in `certlm.msc` and run
+`-restart` (endpoints and certificates are read at startup; hot reload does not rebind ports). When
+several certificates match, the one with a private key and the latest expiry wins.
+
+**Two independent checks**:
+
+1. `--test-config` really loads the certificate (service host path) — missing file, wrong password
+   or unusable private key all fail before deployment;
+2. the process validates again at startup, **before it starts listening** — so you never get
+   "service reports running, 443 aborts every handshake".
+
+> The IIS host ignores `Gateway:Tls` (IIS terminates TLS) and `--test-config` prints an explicit
+> warning instead of pretending it took effect. Both hosts share one `appsettings.json`; if the IIS
+> side also loaded certificates, CI would need production certificates just to pass precheck.
+
+### 5.3 Private-key permissions: the quietest trap
+
+"Has a private key" is not "the key works". If a certificate was imported without persisting the
+key (hand-rolled scripts, some export/import flows), `HasPrivateKey` is still `true` but every
+handshake is aborted — clients only see the connection drop.
+
+This build turns that into a **startup failure** with an actionable message:
+
+```
+certificate 'CN=gw.example.com' has a private key that cannot be opened: Keyset does not exist.
+Re-import it with the key persisted (certlm.msc -> Import with private key, or certutil -importPFX),
+and grant the service account read access to the key.
+```
+
+Do it right:
+
+- import with the key persisted (`certlm.msc` import wizard, or `certutil -importPFX`);
+- if the service runs as a low-privilege account (`NetworkService` …), grant it explicitly:
+  `certlm.msc` → certificate → All Tasks → **Manage Private Keys** → add the account with *Read*.
+
+### 5.4 Shutdown and drain window
+
+```json
+"Gateway": { "Shutdown": { "DrainSeconds": 30 } }
+```
+
+| Value | Behaviour |
+| --- | --- |
+| default `30` | stop accepting new connections, then wait up to 30 s for in-flight requests |
+| `0` | stop immediately (cuts responses in flight; only for pure APIs without long connections) |
+| `>600` | rejected by precheck and clamped to 600 (a typo must not prevent the service from stopping) |
+
+- the value drives both `HostOptions.ShutdownTimeout` and `ServiceBase.StopWork`, so they cannot drift;
+- **hot reload applies here too**: `GatewayOptions` is an in-place singleton read at stop time, so
+  you can shrink the window without a restart;
+- SCM waits 30 s by default for a service to exit
+  (`HKLM\SYSTEM\CurrentControlSet\Control\ServicesPipeTimeout`). Leave headroom — **keep it ≤ 20 s**,
+  otherwise `sc stop` reports a timeout while the process is still draining;
+- long-lived connections (SSE / WebSocket / large downloads) are exactly what this window is for:
+  inside it they finish gracefully, outside it they are cut.
 
 ---
 
@@ -169,6 +289,29 @@ Invoke-WebRequest http://localhost/admin/status -SkipHttpErrorCheck   # localhos
 Invoke-WebRequest http://localhost/api/health -SkipHttpErrorCheck     # proxy path
 ```
 
+### 8.1 Preflight (the equivalent of `nginx -t`)
+
+```powershell
+# The service host really loads certificates; missing files, bad passwords and unusable
+# private keys all fail here, before the service is installed.
+.\DotNet.Yarp.Reverse.Proxy.Gateway.Service.exe --test-config
+# prints "Configuration OK" (exit code 0); warnings are prefixed with "WARNING:" (e.g. expired cert)
+```
+
+Run this before every deployment: it catches "config is right but the certificate isn't installed"
+and "the key was imported without persisting it", which otherwise only surface during a handshake.
+
+### 8.2 TLS self-check
+
+```powershell
+openssl s_client -connect localhost:443 -servername gw.example.com
+openssl s_client -connect localhost:443 -servername api.example.com | openssl x509 -noout -subject
+```
+
+Then confirm in a browser that `https://gw.example.com/health` shows no certificate warning.
+`--test-config` prints the expiry date; rotating is just replace the certificate and `-restart`,
+no configuration change needed.
+
 ---
 
 ## 9. Logs and troubleshooting
@@ -176,6 +319,7 @@ Invoke-WebRequest http://localhost/api/health -SkipHttpErrorCheck     # proxy pa
 | Location | Content |
 | --- | --- |
 | `Log\*.log` | XTrace runtime log, including "gateway started / stopping" lifecycle lines |
+| Startup diagnostics (console / log) | "listening endpoint configured: https://… (subject, thumbprint, validity)" and "drain window N s" — the first lines to read when TLS misbehaves |
 | Event Viewer → Windows Logs → Application | install/start failures |
 | `GET /admin/status` | `hotReload.lastError` explains rejected config |
 
@@ -222,13 +366,13 @@ Stop the service first — the `.exe`/`.dll` are locked while running. To previe
 
 ---
 
-## 12. Known limitations (S1)
+## 12. Known limitations
 
 | Item | Status | Plan |
 | --- | --- | --- |
-| TLS certificates | upstream LB termination, or manual `Kestrel:Endpoints` | S2 (certificate-store first) |
+| TLS certificates | standardised: `Gateway:Tls` (store first, pfx fallback, SNI) | done (verified end to end) |
+| Shutdown drain | configurable: `Gateway:Shutdown:DrainSeconds` (0–600) | done |
 | Service account | defaults to `LocalSystem`, manual `sc config` | S2 install script + ACLs |
-| Shutdown drain | fixed 30 s | S2 configurable |
 | Load testing | not done | S3 (IIS vs Service, same config) |
 | Real SCM lifecycle | commands and startup path verified; no power-loss/reboot drill | S3 |
 

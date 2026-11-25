@@ -1,5 +1,7 @@
+using DotNet.Yarp.Reverse.Proxy.Gateway.Core;
 using DotNet.Yarp.Reverse.Proxy.Gateway.Hosting;
 using Microsoft.AspNetCore.Builder;
+using Microsoft.Extensions.DependencyInjection;
 using NewLife.Agent;
 
 namespace DotNet.Yarp.Reverse.Proxy.Gateway.Service;
@@ -15,8 +17,11 @@ namespace DotNet.Yarp.Reverse.Proxy.Gateway.Service;
 /// </summary>
 public sealed class GatewayService : ServiceBase
 {
-    /// <summary>停机排空窗口。反向代理常有长连接/SSE/WebSocket，5 秒会硬断（S2 会改为可配置项）。</summary>
-    private static readonly TimeSpan ShutdownDrainTimeout = TimeSpan.FromSeconds(30);
+    /// <summary>
+    /// 排空窗口兜底值：配置能读到时用 Gateway:Shutdown:DrainSeconds，读不到（配置损坏/容器内无配置）时用它。
+    /// 30 秒与 nginx 默认的 worker_shutdown_timeout 直觉接近，也足够让绝大多数在途请求收尾。
+    /// </summary>
+    private static readonly TimeSpan FallbackDrainTimeout = TimeSpan.FromSeconds(30);
 
     private readonly String[] _hostArgs;
     private WebApplication? _app;
@@ -71,7 +76,8 @@ public sealed class GatewayService : ServiceBase
             if (t.Exception is not null) WriteLog("网关运行异常：{0}", t.Exception);
         }, TaskContinuationOptions.OnlyOnFaulted);
 
-        WriteLog("网关已启动（{0}）", reason);
+        WriteLog("网关已启动（{0}），排空窗口 {1:0} 秒（Gateway:Shutdown:DrainSeconds）",
+            reason, ResolveDrainTimeout(app).TotalSeconds);
     }
 
     public override void StopWork(String reason)
@@ -81,12 +87,16 @@ public sealed class GatewayService : ServiceBase
         var app = Interlocked.Exchange(ref _app, null);
         if (app is null) return;
 
-        WriteLog("正在停止网关，排空窗口 {0} 秒（{1}）", ShutdownDrainTimeout.TotalSeconds, reason);
+        // 排空窗口在停止时读取（而不是启动时缓存）：配置热重载会原地更新同一个 GatewayOptions 实例，
+        // 所以"改了 DrainSeconds 不重启也生效"——这恰恰是停机参数最需要的能力（先调小、再停机）。
+        var drainTimeout = ResolveDrainTimeout(app);
+
+        WriteLog("正在停止网关，排空窗口 {0:0} 秒（{1}）", drainTimeout.TotalSeconds, reason);
         try
         {
             // 先停监听再排空：StopAsync 会触发 IHostApplicationLifetime.Stopping，
             // Kestrel 停止接受新连接，在窗口内等待在途请求完成。
-            app.StopAsync(ShutdownDrainTimeout).GetAwaiter().GetResult();
+            app.StopAsync(drainTimeout).GetAwaiter().GetResult();
         }
         catch (Exception ex)
         {
@@ -96,6 +106,23 @@ public sealed class GatewayService : ServiceBase
         {
             (app as IDisposable)?.Dispose();
             WriteLog("网关已停止");
+        }
+    }
+
+    /// <summary>
+    /// 读取排空窗口。GatewayOptions 由 AddGateway 以单例注册，热重载会原地改写它，
+    /// 因此每次调用都拿到当前生效值；解析失败时退回 30 秒（停机路径不允许抛异常）。
+    /// </summary>
+    private static TimeSpan ResolveDrainTimeout(WebApplication app)
+    {
+        try
+        {
+            var options = app.Services.GetService<GatewayOptions>();
+            return options?.Shutdown?.DrainTimeout ?? FallbackDrainTimeout;
+        }
+        catch
+        {
+            return FallbackDrainTimeout;
         }
     }
 }

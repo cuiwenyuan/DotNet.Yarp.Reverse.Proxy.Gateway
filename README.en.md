@@ -279,11 +279,16 @@ DotNet.Yarp.Reverse.Proxy.Gateway/   # Repo root (local work dir may be named Do
 │   │   ├── LocationRewriteMiddleware.cs   # Redirect Location rewrite
 │   │   ├── ProxyLoggingMiddleware.cs      # Request/response detail logging
 │   │   ├── SimpleMemoryCache.cs          # Built-in in-memory cache (extension point)
-│   │   └── GatewayLogger.cs              # NewLife.Core XTrace logging wrapper
+│   │   ├── GatewayLogger.cs              # NewLife.Core XTrace logging wrapper
+│   │   ├── TlsOptions.cs                 # TLS / listener / drain config model (Gateway:Tls, Gateway:Shutdown)
+│   │   ├── CertificateResolver.cs        # Certificate resolution: store first, pfx fallback, key usability check
+│   │   └── TlsConfigValidator.cs         # TLS config validation (syntax-only / really-loads-the-cert variant)
 │   ├── DotNet.Yarp.Reverse.Proxy.Gateway.Hosting/  # Application layer: pipeline + validation + LB (Core + YARP)
 │   │   ├── GatewayHostFactory.cs         # Service registration & middleware order (single source of truth)
 │   │   ├── GatewayCommandLine.cs         # --test-config / --diff-config / --convert-nginx
 │   │   ├── ConfigValidator.cs            # Config precheck (startup precheck + hot-reload gate)
+│   │   ├── KestrelTransport.cs           # Listener plan: certificates resolve at Build, before binding
+│   │   ├── StartupLog.cs                 # Startup diagnostics (log + console, UTF-8 when redirected)
 │   │   └── WeightedLoadBalancingPolicy.cs # Weighted load-balancing policy (Metadata.Weight)
 │   ├── DotNet.Yarp.Reverse.Proxy.Gateway.Web/      # IIS/ANCM host (thin shell, no direct YARP reference)
 │   │   ├── Program.cs                    # CLI short-circuit -> Hosting build -> Run
@@ -479,6 +484,9 @@ Example:
 | `ConcurrencyLimit:WaitEnabled` | `false` | Queue excess requests for a free slot (smooth mode); default rejects immediately |
 | `ConcurrencyLimit:MaxWaitMs` | `1000` | Max queue wait in ms; on timeout returns `StatusCode` |
 | `ConcurrencyLimit:StatusCode` | `503` | HTTP status on concurrency overflow (matches nginx `limit_conn` default), also writes `Retry-After: 1` and `X-Concurrency-Limit` headers |
+| `Tls:Enabled` | `false` | **Windows Service host only**: the process owns Kestrel binding (the IIS host ignores it — IIS terminates TLS); once enabled, `--urls`/`ASPNETCORE_URLS` are ignored. See the [deployment guide](docs/Windows-Service-Deployment.en.md#52-host-owned-tls-certificate-store-first-pfx-as-fallback) |
+| `Tls:Endpoints` | `[]` | Endpoint array: `Address`/`Port`/`Certificate` (store `Subject` or `Thumbprint` + `StoreName`/`StoreLocation`, pfx fallback) / `Sni` (multi-host on one port) |
+| `Shutdown:DrainSeconds` | `30` | Drain window on stop (seconds, 0–600): drives both `HostOptions.ShutdownTimeout` and `ServiceBase.StopWork`; long-lived connections (SSE/WebSocket) use it to finish |
 
 **Runtime robustness**: the loopback addresses `127.0.0.1` and `::1` are trusted for `X-Forwarded-*`, so IP filtering and per-IP rate limiting see the real client behind IIS ANCM. Unhandled exceptions are logged and returned as JSON 500 (an already-started response is left untouched). ProxyLogging / Retry / ResponseCache skip full buffering for known responses above 8 MB; cache metadata and body share one entry, and expired entries are reclaimed when the cache is full.
 
@@ -712,6 +720,9 @@ root) — free to use, modify, and redistribute. For production, please:
 - Move API keys / secrets out of config into a secret store or config center;
 - Disable `ProxyLogging:LogResponseBody` or limit `MaxBodyBytes` to avoid memory pressure on large responses;
 - Terminate TLS (HTTPS binding) in front of IIS and rely on `UseForwardedHeaders` to restore the real scheme.
+- Under the Windows Service host, use `Gateway:Tls` and let the gateway listen on 443 itself
+  (certificate store first, pfx fallback): keep the pfx password in an environment variable and make
+  sure the service account can read the certificate's private key.
 
 ---
 

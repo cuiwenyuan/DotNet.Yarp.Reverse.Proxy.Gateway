@@ -56,10 +56,23 @@ src/
 | 阶段 | 任务 | 验收标准 |
 | --- | --- | --- |
 | **S1 宿主可用** ✅ | ~~①新建 `Gateway.Hosting`…②`Gateway.Web` 改为调用 `Hosting`…③新建 `Gateway.Service`…~~ **全部完成（2026-11-24）**：`Hosting` 承载管线/校验/负载策略/CLI；`Web/Program.cs` 已缩为 3 行薄壳；`Service` 含 `ServiceBase` 宿主、入口三分流、`ContentRootPath=AppContext.BaseDirectory`、面板关闭 | **已验证**：三框架 0 错误；单测 22/22；两宿主 `--test-config` 均 OK；Web 前台直跑 `/`、`/health`、`/admin/status`、`/metrics` 正常；Service 无参数直跑同样正常；`-run` 路径下 `StartWork` 接通 Kestrel（18091 监听成功）；代理链路 `/api/probe` 经 rewrite、LB、健康检查切换后返回 200 |
-| **S2 生产就绪** | ①Kestrel 端点与 TLS（优先证书存储 `Subject`+`Store`，避免明文口令）②优雅停机排空窗口可配置（默认 30s，对齐 `HostOptions.ShutdownTimeout`）③服务账户改低权限 + 目录 ACL 脚本 ④安装/卸载脚本、发布产物 `gateway-service-<tfm>-v<版本>.zip` ⑤文档 `docs/Windows-Service-Deployment.{zh-CN,en}.md` + README 同步 | 在目标机完成一次"安装→代理→热重载→停止→卸载"全流程；`sc.exe failure` 恢复策略配置生效 |
+| **S2 生产就绪**（部分完成） | ①Kestrel 端点与 TLS（证书存储 `Subject`/`Thumbprint` 优先，pfx 兜底，SNI 多域名）✅ 完成 ②排空窗口可配置 `Gateway:Shutdown:DrainSeconds`（0–600，对齐 `HostOptions.ShutdownTimeout`）✅ 完成 ③服务账户改低权限 + 目录 ACL 脚本 ④安装/卸载脚本、发布产物 `gateway-service-<tfm>-v<版本>.zip` ⑤文档 `docs/Windows-Service-Deployment.{zh-CN,en}.md` + README 同步 ✅ 完成 | ①② 已验证（见下方进度）；整体验收仍需在目标机完成一次"安装→代理→热重载→停止→卸载"全流程 + `sc.exe failure` 恢复策略 |
 | **S3 验证** | ①真实 SCM 生命周期（含断电/重启后自恢复）②同配置下 IIS vs Service 压测（小包高频 + 大文件，RPS/p50/p99/CPU/工作集）③长连接排空实测 | 压测结论写入评估报告；评估状态从"已评估"升级为"已验证" |
 
-**进度**：S1 已完成（实际约 1 人日，含 `Hosting` 抽取与双宿主冒烟）；S2 约 2 人日（TLS、账户 ACL、可配置排空、安装脚本、文档已先行）；S3 视压测环境而定。
+**进度**：S1 已完成（实际约 1 人日，含 `Hosting` 抽取与双宿主冒烟）。S2 已完成 ②⑤ 与 ①：
+
+- **TLS（2026-11-25）**：新增 `Gateway:Tls`（`Enabled` + `Endpoints[]`，支持 `Address`/`Port`/`Certificate`/`Sni`），
+  证书来源为**证书存储优先（`Subject` 或 `Thumbprint` + `StoreName`/`StoreLocation`）、pfx 兜底**，pfx 口令支持 `${ENV}`。
+  证书在 **Build 阶段**解析（早于监听），并把"私钥引用存在但打不开"也变成启动失败；`--test-config` 在服务宿主档真实加载证书。
+  IIS 宿主忽略该节点并给出警告（TLS 由 IIS 终止）。实测：存储证书 `CN=gw-e2e.local` 握手成功、SNI `alt.gw.local` 换证正确、无 SNI 回退默认证书。
+- **排空窗口（2026-11-25）**：`Gateway:Shutdown:DrainSeconds` 同时驱动 `HostOptions.ShutdownTimeout` 与 `StopWork`，
+  停止时读取（热重载即生效），预检拒绝 >600 的配置。实测启动日志输出"排空窗口 45 秒"。
+- 同时修掉一个只有真实环境才会暴露的坑：控制台输出被重定向时中文变乱码（Windows 默认代码页 936），
+  现改为重定向时自动切 UTF-8。
+
+剩余：③服务账户 ACL 脚本、④安装/卸载脚本（产物 zip 已在 CI 中）。
+
+S3 视压测环境而定。
 
 ### 1.5 实施时必读的四个坑
 

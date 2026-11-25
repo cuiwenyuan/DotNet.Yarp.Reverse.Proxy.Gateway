@@ -1,11 +1,13 @@
 using System.Net;
 using DotNet.Yarp.Reverse.Proxy.Gateway.Core;
 using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.HttpOverrides;
 using Microsoft.AspNetCore.ResponseCompression;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
 using Yarp.ReverseProxy;
 using Yarp.ReverseProxy.LoadBalancing;
 
@@ -26,7 +28,13 @@ namespace DotNet.Yarp.Reverse.Proxy.Gateway.Hosting;
 public static class GatewayHostFactory
 {
     /// <summary>按给定宿主选项构建网关（不启动监听）。</summary>
-    public static WebApplication Build(WebApplicationOptions options)
+    /// <param name="options">宿主选项（ContentRoot 等）。</param>
+    /// <param name="ownsTransport">
+    /// 是否由本宿主接管传输层（Kestrel 监听 + TLS）。仅 Windows 服务宿主为 true：
+    /// IIS/ANCM 托管时由 IIS 监听 80/443 并把请求转发给进程内 Kestrel，
+    /// 这里若再调用 Listen 会绑定失败或与 IIS 抢端口。
+    /// </param>
+    public static WebApplication Build(WebApplicationOptions options, Boolean ownsTransport = false)
     {
         var builder = WebApplication.CreateBuilder(options);
 
@@ -34,6 +42,29 @@ public static class GatewayHostFactory
         //     LoadFromConfig 借助 IConfiguration 的 reloadOnChange，修改 appsettings.json 后无需重启即可热加载（等价 nginx -s reload）。
         //     自定义负载策略 Weighted（按 Metadata.Weight 加权随机）也在此时注册进 DI，YARP 按名自动选用。
         var gatewayOptions = builder.Configuration.GetSection("Gateway").Get<GatewayOptions>() ?? new GatewayOptions();
+
+        // (1.1) 优雅停机窗口：显式设置，避免"改了 Gateway:Shutdown 却仍按框架默认值排空"。
+        //       HostOptions.ShutdownTimeout 决定 IHost.StopAsync 愿意等多久，
+        //       长连接（SSE/WebSocket/大文件下载）必须靠它拿到排空时间。
+        var drainTimeout = gatewayOptions.Shutdown.DrainTimeout;
+        builder.Services.Configure<HostOptions>(host => host.ShutdownTimeout = drainTimeout);
+
+        // (1.2) 传输层（仅自管宿主）：证书在此解析，配置或证书有问题会在 Build 阶段直接失败，
+        //       而不是等到 RunAsync 里抛异常（那会变成"服务显示运行中、端口没在听"）。
+        if (ownsTransport)
+        {
+            var plan = KestrelTransportPlan.Prepare(gatewayOptions.Tls, builder.Environment.ContentRootPath, StartupLog.Write);
+            if (plan is not null)
+            {
+                StartupLog.Write($"传输层由本进程接管：{plan.Endpoints.Count} 个端点，排空窗口 {drainTimeout.TotalSeconds:0} 秒；--urls/ASPNETCORE_URLS 将被忽略");
+                builder.WebHost.ConfigureKestrel(kestrel => plan.ApplyTo(kestrel));
+            }
+            else
+            {
+                StartupLog.Write($"未启用 Gateway:Tls，沿用 --urls/ASPNETCORE_URLS 监听，排空窗口 {drainTimeout.TotalSeconds:0} 秒");
+            }
+        }
+
         builder.Services.AddReverseProxy()
             .LoadFromConfig(builder.Configuration.GetSection("ReverseProxy"))
             .ConfigureHttpClient((context, handler) =>
@@ -74,11 +105,11 @@ public static class GatewayHostFactory
     }
 
     /// <summary>从命令行参数构建网关。ContentRoot 按 --contentRoot → ASPNETCORE_CONTENTROOT → 程序目录 解析。</summary>
-    public static WebApplication Build(string[] args) => Build(new WebApplicationOptions
+    public static WebApplication Build(string[] args, Boolean ownsTransport = false) => Build(new WebApplicationOptions
     {
         Args = args,
         ContentRootPath = GatewayCommandLine.ResolveContentRoot(args),
-    });
+    }, ownsTransport);
 
     /// <summary>
     /// 中间件顺序（由外到内）。两个宿主必须走同一份，不允许在宿主里增删中间件。

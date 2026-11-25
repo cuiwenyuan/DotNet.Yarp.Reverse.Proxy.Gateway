@@ -259,11 +259,16 @@ DotNet.Yarp.Reverse.Proxy.Gateway/   # 仓库根（本地工作目录名可能�
 │   │   ├── LocationRewriteMiddleware.cs   # 重定向 Location 改写
 │   │   ├── ProxyLoggingMiddleware.cs      # 请求/响应详情日志
 │   │   ├── SimpleMemoryCache.cs          # 内置内存缓存组件（扩展点）
-│   │   └── GatewayLogger.cs              # NewLife.Core XTrace 日志封装
+│   │   ├── GatewayLogger.cs              # NewLife.Core XTrace 日志封装
+│   │   ├── TlsOptions.cs                 # TLS/监听/排空配置模型（Gateway:Tls / Gateway:Shutdown）
+│   │   ├── CertificateResolver.cs        # 证书解析：存储优先、pfx 兜底、私钥可用性校验
+│   │   └── TlsConfigValidator.cs         # TLS 配置校验（语法档 / 真实加载证书档）
 │   ├── DotNet.Yarp.Reverse.Proxy.Gateway.Hosting/  # 应用层：管线组装 + 校验 + 负载策略（引 Core + YARP）
 │   │   ├── GatewayHostFactory.cs         # 服务注册与中间件顺序（唯一真相，两宿主共用）
 │   │   ├── GatewayCommandLine.cs         # --test-config / --diff-config / --convert-nginx
 │   │   ├── ConfigValidator.cs            # 配置预检（启动预检 + 热重载闸门共用）
+│   │   ├── KestrelTransport.cs           # 监听端点计划：证书在 Build 阶段解析，失败早于监听
+│   │   ├── StartupLog.cs                 # 启动诊断输出（日志 + 控制台，重定向时切 UTF-8）
 │   │   └── WeightedLoadBalancingPolicy.cs # 加权负载策略（Metadata.Weight）
 │   ├── DotNet.Yarp.Reverse.Proxy.Gateway.Web/      # IIS/ANCM 宿主（薄壳，不直接引 YARP）
 │   │   ├── Program.cs                    # CLI 短路 → Hosting 构建 → Run
@@ -457,6 +462,9 @@ DotNet.Yarp.Reverse.Proxy.Gateway/   # 仓库根（本地工作目录名可能�
 | `ConcurrencyLimit:WaitEnabled` | `false` | 超额时是否排队等待空位（平滑模式）；默认立即拒绝 |
 | `ConcurrencyLimit:MaxWaitMs` | `1000` | 排队模式最长等待毫秒数，超时返回 `StatusCode` |
 | `ConcurrencyLimit:StatusCode` | `503` | 并发超限时的 HTTP 状态码（对齐 nginx `limit_conn` 默认行为），并回写 `Retry-After: 1` 与 `X-Concurrency-Limit` 头 |
+| `Tls:Enabled` | `false` | **仅 Windows 服务宿主**：由本进程接管 Kestrel 监听（IIS 宿主忽略，TLS 由 IIS 终止）；启用后 `--urls`/`ASPNETCORE_URLS` 被忽略。详见[服务部署指南](docs/Windows-Service-Deployment.zh-CN.md#52-自管-tls证书存储优先pfx-兜底) |
+| `Tls:Endpoints` | `[]` | 监听端点数组：`Address`/`Port`/`Certificate`（存储 `Subject` 或 `Thumbprint` + `StoreName`/`StoreLocation`，pfx 兜底）/`Sni`（同端口多域名） |
+| `Shutdown:DrainSeconds` | `30` | 停止时的连接排空窗口（秒，0–600）：同时驱动 `HostOptions.ShutdownTimeout` 与 `ServiceBase.StopWork`，长连接/SSE/WebSocket 靠它收尾 |
 
 **运行期鲁棒性**：默认信任本机 `127.0.0.1` / `::1` 的 `X-Forwarded-*`，使 IIS ANCM 后的 IP 黑白名单与 per-IP 限流能还原真实客户端；未处理异常统一记录并返回 JSON 500（响应已开始时不改写）；ProxyLogging / Retry / ResponseCache 对已知超过 8MB 的响应不做全量缓冲，缓存元数据与响应体存于同一条目并在满额时回收过期项。
 
@@ -677,7 +685,9 @@ zip 内为完整发布目录（dll / appsettings.json / web.config / wwwroot）�
 
 - 将 API Key / 密钥从配置中移出，改由密钥库或配置中心注入；
 - 关闭 `ProxyLogging:LogResponseBody` 或限制 `MaxBodyBytes` 以避免大响应占用内存；
-- 在 IIS 前置 TLS（HTTPS 绑定），并依赖 `UseForwardedHeaders` 还原真实协议。
+- IIS 部署：在 IIS 前置 TLS（HTTPS 绑定），并依赖 `UseForwardedHeaders` 还原真实协议；
+- Windows 服务部署：用 `Gateway:Tls` 让网关自己监听 443（证书存储优先、pfx 兜底），
+  pfx 口令走环境变量，并确认服务账户对证书私钥有读权限。
 
 ---
 

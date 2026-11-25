@@ -1,15 +1,17 @@
 # Windows 服务部署指南（NewLife.Agent）
 
-把网关作为 **Windows 服务**运行，不依赖 IIS。适合：目标机不能装 IIS、需要进程级自愈、
+把网关作为 **Windows 服务**运行，不依赖 IIS。适合：目标机不能装 IIS、需要进程级自愈、  
 需要与 Linux/容器共用同一套宿主逻辑的场景。
 
-> 配套文档：[IIS 安装部署指南](IIS-Deployment.zh-CN.md) · [Windows 服务技术评估](Windows-Service-NewLifeAgent-Assessment.zh-CN.md) ·
+> 配套文档：[IIS 安装部署指南](IIS-Deployment.zh-CN.md) · [Windows 服务技术评估](Windows-Service-NewLifeAgent-Assessment.zh-CN.md) ·  
 > [系统架构](Architecture.zh-CN.md) · **English: [Windows Service Deployment](Windows-Service-Deployment.en.md)**
 >
 > 适用版本：`net6.0` / `net8.0` / `net10.0`（下文以 `net10.0` 为例）。
 >
-> **实施状态**：S1（宿主可用）已完成并通过冒烟；S2 中的 TLS 端点、服务账户 ACL 脚本、
-> 压测仍待实施，相关章节已标注「待 S2」。
+> **实施状态**：S1（宿主可用）已完成并通过冒烟；S2 的 **TLS 端点（证书存储优先 + pfx 兜底 + SNI）**
+> 与 **可配置排空窗口** 已实施并通过端到端验证；服务账户 ACL 脚本与压测待实施，相关章节已标注「待 S2」。
+
+
 
 ---
 
@@ -33,15 +35,15 @@ dotnet publish src/DotNet.Yarp.Reverse.Proxy.Gateway.Service -c Release -f net10
 
 产物特征（与 IIS 产物刻意区分）：
 
-| 文件 | 说明 |
-| --- | --- |
-| `DotNet.Yarp.Reverse.Proxy.Gateway.Service.exe` / `.dll` | 服务宿主 |
-| `DotNet.Yarp.Reverse.Proxy.Gateway.Hosting.dll` | 共享的应用层（管线、校验、负载策略） |
-| `DotNet.Yarp.Reverse.Proxy.Gateway.Core.dll` | 治理内核 |
-| `NewLife.Agent.dll` | 服务框架（**只有服务产物带这个**） |
-| `appsettings.json` | 与 Web 项目**同一份源文件**（链接生成，不会各自漂移） |
-| `Config\Agent.config` | 服务元数据与健康阈值（第二套配置体系） |
-| `wwwroot\` | 静态首页 |
+| 文件                                                       | 说明                              |
+| -------------------------------------------------------- | ------------------------------- |
+| `DotNet.Yarp.Reverse.Proxy.Gateway.Service.exe` / `.dll` | 服务宿主                            |
+| `DotNet.Yarp.Reverse.Proxy.Gateway.Hosting.dll`          | 共享的应用层（管线、校验、负载策略）              |
+| `DotNet.Yarp.Reverse.Proxy.Gateway.Core.dll`             | 治理内核                            |
+| `NewLife.Agent.dll`                                      | 服务框架（**只有服务产物带这个**）             |
+| `appsettings.json`                                       | 与 Web 项目**同一份源文件**（链接生成，不会各自漂移） |
+| `Config\Agent.config`                                    | 服务元数据与健康阈值（第二套配置体系）             |
+| `wwwroot\`                                               | 静态首页                            |
 
 > 产物里**没有 `web.config`** —— 这个宿主不经 IIS，不需要它。
 
@@ -67,32 +69,40 @@ dotnet publish src/DotNet.Yarp.Reverse.Proxy.Gateway.Service -c Release -f net10
 .\DotNet.Yarp.Reverse.Proxy.Gateway.Service.exe -uninstall
 ```
 
-服务名：**`YarpGateway`**（在 `Config\Agent.config` 的 `ServiceName` 中修改；同一台机器多实例时
+服务名：**`YarpGateway`**（在 `Config\Agent.config` 的 `ServiceName` 中修改；同一台机器多实例时  
 必须改成不同名字，并各自使用独立目录与端口）。
 
 ---
 
 ## 4. 三种运行方式
 
-| 方式 | 命令 | 用途 |
-| --- | --- | --- |
-| 系统服务 | 安装后由 SCM 以 `-s` 拉起 | 生产 |
-| 前台直跑 | `.\...Service.exe`（**无参数**） | 排查、容器、CI 冒烟 |
-| 模拟运行 | `.\...Service.exe -run` | 开发调试（**需交互式终端**） |
+| 方式   | 命令                          | 用途               |
+| ---- | --------------------------- | ---------------- |
+| 系统服务 | 安装后由 SCM 以 `-s` 拉起          | 生产               |
+| 前台直跑 | `.\...Service.exe`（**无参数**） | 排查、容器、CI 冒烟      |
+| 模拟运行 | `.\...Service.exe -run`     | 开发调试（**需交互式终端**） |
 
-> **无参数直跑**是刻意保留的兼容契约：`dotnet <dll>` 就等于启动网关。
+> **无参数直跑**是刻意保留的兼容契约：`dotnet <dll>` 就等于启动网关。  
 > 若不加这层兼容，Agent 会把无参数解释成「进交互菜单」，在无控制台环境直接抛异常。
 
 ---
 
-## 5. 监听端口与地址
+## 5. 监听端口与 HTTPS
 
-当前版本沿用 ASP.NET Core 的标准配置方式，按优先级：
+两种模式，二选一：
+
+| 模式 | 开关 | 监听来源 |
+| --- | --- | --- |
+| 交给框架（默认） | `Gateway:Tls:Enabled = false` | `--urls` → `ASPNETCORE_URLS` → 默认 `http://localhost:5000` |
+| **本进程接管** | `Gateway:Tls:Enabled = true` | **只用 `Gateway:Tls:Endpoints`**；`--urls` / `ASPNETCORE_URLS` 被忽略（启动日志会写明） |
+
+### 5.1 交给框架（默认，沿用 ASP.NET Core 规则）
+
+优先级：
 
 1. 命令行：`.\...Service.exe --urls "http://0.0.0.0:8080"`
 2. 环境变量：`ASPNETCORE_URLS=http://0.0.0.0:8080`
-3. `appsettings.json` 的 `Kestrel:Endpoints` 节点
-4. 默认 `http://localhost:5000`
+3. 默认 `http://localhost:5000`
 
 生产建议：
 
@@ -101,18 +111,110 @@ dotnet publish src/DotNet.Yarp.Reverse.Proxy.Gateway.Service -c Release -f net10
 [Environment]::SetEnvironmentVariable("ASPNETCORE_URLS", "http://0.0.0.0:80", "Machine")
 ```
 
-> `http://0.0.0.0:80` 与 IIS 的 80 端口**互斥**：两者只能有一个占用。
+> `http://0.0.0.0:80` 与 IIS 的 80 端口**互斥**：两者只能有一个占用。  
 > 详见[技术评估第 4.2 节](Windows-Service-NewLifeAgent-Assessment.zh-CN.md)。
 
-### 5.1 HTTPS（待 S2）
+### 5.2 自管 TLS：证书存储优先，pfx 兜底
 
-当前版本未内置证书配置。两种过渡方案：
+`Gateway:Tls` 让网关自己监听 443 并出示证书，不需要 IIS、不需要前置 LB：
 
-- 前置负载均衡/NLB 终止 TLS（推荐，网关只听 80）；
-- 在 `appsettings.json` 增加 `Kestrel:Endpoints:Https`，或改用证书存储
-  （`Certificate:Subject` + `Store`，避免在配置里写明文口令）。
+```json
+"Gateway": {
+  "Tls": {
+    "Enabled": true,
+    "Endpoints": [
+      {
+        "Name": "https",
+        "Address": "0.0.0.0",
+        "Port": 443,
+        "Certificate": {
+          "Subject": "CN=gw.example.com",
+          "StoreName": "My",
+          "StoreLocation": "LocalMachine"
+        },
+        "Sni": {
+          "api.example.com": {
+            "Subject": "CN=api.example.com",
+            "StoreName": "My",
+            "StoreLocation": "LocalMachine"
+          }
+        }
+      },
+      { "Name": "http", "Address": "0.0.0.0", "Port": 80 }
+    ]
+  }
+}
+```
 
-> S2 会把「证书存储优先、pfx 兜底」做成标准配置项并补文档。
+| 字段 | 说明 |
+| --- | --- |
+| `Address` | IP 字面量、`*`、`0.0.0.0`（仅 IPv4）、`::`（IPv6 任意，双栈）。**不接受主机名**。 |
+| `Port` | 1–65535。 |
+| `Certificate` | 留空 = 该端点只跑 HTTP。 |
+| `Subject` | 主题匹配，`CN=gw.example.com` 或裸主机名（按 CN / SAN 匹配）均可。 |
+| `Thumbprint` | 指纹（SHA-1，可带空格）。证书轮换期最精确的锁定方式，与 `Subject` 同时配时优先。 |
+| `StoreName` / `StoreLocation` | 默认 `My` / `LocalMachine`。 |
+| `PfxPath` / `PfxPassword` | 文件兜底。相对路径按 `appsettings.json` 所在目录解析；口令支持 `${ENV_NAME}`。 |
+| `Sni` | 同一端口按主机名换证书，等价 nginx 的多个 `server_name + ssl_certificate`；未命中的主机名回退到 `Certificate`。 |
+
+**来源优先级**：配了 `Subject`/`Thumbprint` 就查证书存储；查不到且配了 `PfxPath` 才回退到文件，**并在日志里写明回退原因**（降级不静默）。两者都没有 → 启动直接失败。
+
+**pfx 口令不要写明文**：
+
+```powershell
+[Environment]::SetEnvironmentVariable("GW_PFX_PASSWORD", "***", "Machine")
+```
+
+```json
+{ "PfxPath": "certs/gw.pfx", "PfxPassword": "${GW_PFX_PASSWORD}" }
+```
+
+变量没设置时会**直接报错并指出变量名**，而不是拿空口令去试（两种情况报错一模一样，很难查）。
+
+**证书轮换**：证书存储方案只需在 `certlm.msc` 里换掉同名证书，再 `-restart`（监听端点与证书在启动时读取，热重载不会重绑端口）。多张同名证书命中时，取「有私钥且到期最晚」的那张。
+
+**启动期双重校验**：
+
+1. `--test-config` 会真实加载证书（服务宿主档），证书缺失/口令错/私钥不可用都在部署前失败；
+2. 进程启动时再校验一次，且**发生在开始监听之前**——不会出现「服务显示运行中、443 却握手失败」。
+
+> IIS 宿主会忽略 `Gateway:Tls`（TLS 由 IIS 终止），`--test-config` 会给出明确警告而不是假装生效。  
+> 之所以这样设计：同一份 `appsettings.json` 被两个宿主共用，若 IIS 侧也去加载证书，CI 上就没有证书可查。
+
+### 5.3 私钥权限：最容易被静默踩中的坑
+
+证书「有私钥」不等于「能用」。若以不会持久化私钥的方式导入（自写脚本、某些导出/导入流程），
+`HasPrivateKey` 仍为 `true`，但握手会**直接中止**，客户端只看到连接被断开。
+
+本版本把这种情况变成**启动失败**，错误信息自带排查方向：
+
+```
+certificate 'CN=gw.example.com' has a private key that cannot be opened: 密钥集不存在。
+Re-import it with the key persisted (certlm.msc -> Import with private key, or certutil -importPFX),
+and grant the service account read access to the key.
+```
+
+正确做法：
+
+- 导入时勾选「**将此密钥标记为可导出**」或用 `certutil -importPFX`（默认持久化私钥）；
+- 服务账户若换成了 `NetworkService` 等低权限账户，必须额外授权：`certlm.msc` → 证书 → 所有任务 → **管理私钥** → 添加该账户「读取」。
+
+### 5.4 停机与排空窗口
+
+```json
+"Gateway": { "Shutdown": { "DrainSeconds": 30 } }
+```
+
+| 值 | 行为 |
+| --- | --- |
+| 默认 `30` | 停止时停止接受新连接，并在 30 秒内等待在途请求自然结束 |
+| `0` | 立即停止（会硬断正在传输的响应，仅适合无长连接的纯 API） |
+| `>600` | 预检直接报错，按 600 处理（配置笔误不应让服务停不下来） |
+
+- 该值同时作用于 `HostOptions.ShutdownTimeout` 与 `ServiceBase.StopWork`，两处不会不一致；
+- **热重载对排空窗口也生效**：`GatewayOptions` 是原地更新的单例，停止时才读取——所以可以「先调小、再停机」；
+- SCM 等待服务退出的默认超时是 30 秒（`HKLM\SYSTEM\CurrentControlSet\Control\ServicesPipeTimeout`）。排空窗口要留余量，**建议 ≤ 20 秒**，否则 `sc stop` 会先报超时；
+- 长连接（SSE / WebSocket / 大文件下载）是最需要这个窗口的场景：窗口内它们能自然收尾，窗口外才被强制断开。
 
 ---
 
@@ -120,10 +222,10 @@ dotnet publish src/DotNet.Yarp.Reverse.Proxy.Gateway.Service -c Release -f net10
 
 两套配置，职责不同，**不要混用**：
 
-| 文件 | 管什么 | 生效方式 |
-| --- | --- | --- |
-| `appsettings.json` | 路由 / 集群 / 全部治理参数（限流、IP、CORS、熔断、认证、日志…） | **保存即热重载**（≤1s，校验闸门拦截非法配置） |
-| `Config\Agent.config` | 服务名、显示名、健康阈值、看门狗、面板开关 | 改后**重启服务** |
+| 文件                    | 管什么                                    | 生效方式                       |
+| --------------------- | -------------------------------------- | -------------------------- |
+| `appsettings.json`    | 路由 / 集群 / 全部治理参数（限流、IP、CORS、熔断、认证、日志…） | **保存即热重载**（≤1s，校验闸门拦截非法配置） |
+| `Config\Agent.config` | 服务名、显示名、健康阈值、看门狗、面板开关                  | 改后**重启服务**                 |
 
 热重载行为与 IIS 方案完全一致（同一个 `GatewayHotReload`）：
 
@@ -138,7 +240,7 @@ Invoke-RestMethod -Method Post http://localhost:5000/admin/reload
 
 默认**已关闭**（`Config\Agent.config` 的 `EnableWebPanel=false`）。
 
-原因：该面板默认口令 `admin/admin`、额外监听 5580。对公网反向代理来说，多一个默认口令的
+原因：该面板默认口令 `admin/admin`、额外监听 5580。对公网反向代理来说，多一个默认口令的  
 管理面是纯风险。网关自身已有两个只读端点，日常够用：
 
 - `GET /metrics` —— Prometheus 文本，接监控
@@ -151,12 +253,12 @@ Invoke-RestMethod -Method Post http://localhost:5000/admin/reload
 `Config\Agent.config`：
 
 ```xml
-<MaxMemory>0</MaxMemory>      <!-- 工作集超过 N MB 自动重启；0=不限 -->
-<MaxThread>1000</MaxThread>   <!-- 线程数超限重启 -->
-<MaxHandle>10000</MaxHandle>  <!-- 句柄数超限重启（Windows） -->
-<AutoRestart>0</AutoRestart>  <!-- 定时重启间隔（分钟），0=关闭 -->
-<RestartTimeRange>02:00-05:00</RestartTimeRange>  <!-- 只允许在该时段重启 -->
-<WatchDog></WatchDog>         <!-- 守护其它服务，逗号分隔 -->
+<MaxMemory>0</MaxMemory>      
+<MaxThread>1000</MaxThread>   
+<MaxHandle>10000</MaxHandle>  
+<AutoRestart>0</AutoRestart>  
+<RestartTimeRange>02:00-05:00</RestartTimeRange>  
+<WatchDog></WatchDog>         
 ```
 
 建议先给宽松阈值，观察一周再收紧；`AutoRestart` 配合低峰时段使用。
@@ -198,21 +300,45 @@ Invoke-WebRequest http://localhost/admin/status -SkipHttpErrorCheck # 状态 JSO
 Invoke-WebRequest http://localhost/api/health -SkipHttpErrorCheck
 ```
 
+### 8.1 部署前预检（等价 nginx -t）
+
+```powershell
+# 服务宿主会真实加载 TLS 证书；证书缺失/私钥不可用/端口越界都在这步失败
+.\DotNet.Yarp.Reverse.Proxy.Gateway.Service.exe --test-config
+# 输出 Configuration OK（退出码 0）；有告警会以 WARNING: 前缀列出（如证书已过期）
+```
+
+CI 与上线前都应跑这一步：它能拦住「配置写对了但证书没装」「私钥导入没带密钥」这类只在握手时炸的错误。
+
+### 8.2 TLS 自检
+
+```powershell
+# 证书链与协议
+openssl s_client -connect localhost:443 -servername gw.example.com
+
+# SNI 是否命中正确证书（多域名时逐条验）
+openssl s_client -connect localhost:443 -servername api.example.com | openssl x509 -noout -subject
+```
+
+浏览器侧再确认一遍：`https://gw.example.com/health` 不应出现证书告警。  
+`--test-config` 会提示证书到期日；到期前更换证书后 `-restart` 即可，不需要改配置。
+
 ---
 
 ## 9. 日志与排错
 
-| 位置 | 内容 |
-| --- | --- |
-| `Log\*.log`（发布目录） | XTrace 运行日志（含「网关已启动 / 正在停止网关」等服务生命周期记录） |
-| 事件查看器 → Windows 日志 → 应用程序 | 服务安装/启动失败（来源含 `YarpGateway`） |
-| `GET /admin/status` | `hotReload.lastError` 看配置被闸门拒绝的原因 |
+| 位置                        | 内容                                      |
+| ------------------------- | --------------------------------------- |
+| `Log\*.log`（发布目录）         | XTrace 运行日志（含「网关已启动 / 正在停止网关」等服务生命周期记录） |
+| 启动诊断（控制台 / 日志）            | 「监听端点已配置：https://…（证书主题、指纹、有效期）」与「排空窗口 N 秒」——TLS 出问题先看这几行 |
+| 事件查看器 → Windows 日志 → 应用程序 | 服务安装/启动失败（来源含 `YarpGateway`）            |
+| `GET /admin/status`       | `hotReload.lastError` 看配置被闸门拒绝的原因       |
 
-**排错顺序**：先看 `Log\` 里有没有「网关已启动」→ 再看 `Content root path` 是否指向发布目录
+**排错顺序**：先看 `Log\` 里有没有「网关已启动」→ 再看 `Content root path` 是否指向发布目录  
 → 最后看 `/admin/status` 的 `hotReload` 与降级字段。
 
-> 服务模式下当前工作目录是 `C:\Windows\System32`。宿主已显式把 ContentRoot 指向程序目录，
-> 因此 `appsettings.json` 一定能被读到；若你自行改了启动方式，务必确认日志里的
+> 服务模式下当前工作目录是 `C:\Windows\System32`。宿主已显式把 ContentRoot 指向程序目录，  
+> 因此 `appsettings.json` 一定能被读到；若你自行改了启动方式，务必确认日志里的  
 > `Content root path` 不是 `System32`——否则会出现「服务在跑、所有路由 404」的诡异现象。
 
 ---
@@ -221,13 +347,13 @@ Invoke-WebRequest http://localhost/api/health -SkipHttpErrorCheck
 
 两种部署方式**共用同一份代码、同一份 appsettings.json**，只是两个宿主项目：
 
-| 产物 | 宿主 | 依赖 |
-| --- | --- | --- |
-| `gateway-<tfm>-v<版本>.zip` | `Gateway.Web` | IIS + ANCM + Hosting Bundle |
-| `gateway-service-<tfm>-v<版本>.zip` | `Gateway.Service` | 只需 .NET 运行时 |
+| 产物                                | 宿主                | 依赖                          |
+| --------------------------------- | ----------------- | --------------------------- |
+| `gateway-<tfm>-v<版本>.zip`         | `Gateway.Web`     | IIS + ANCM + Hosting Bundle |
+| `gateway-service-<tfm>-v<版本>.zip` | `Gateway.Service` | 只需 .NET 运行时                 |
 
-同一台机器上**二选一**（80 端口互斥）；不同机器可以各用各的。
-功能上完全对等：路由、治理、热重载、`/metrics`、`/admin/status` 全部一致——
+同一台机器上**二选一**（80 端口互斥）；不同机器可以各用各的。  
+功能上完全对等：路由、治理、热重载、`/metrics`、`/admin/status` 全部一致——  
 中间件顺序由 `Gateway.Hosting` 统一编排，两个宿主不允许各自增删。
 
 ---
@@ -255,17 +381,17 @@ Invoke-WebRequest http://localhost/health -SkipHttpErrorCheck
 
 ---
 
-## 12. 已知限制（S1 现状）
+## 12. 已知限制
 
-| 项 | 现状 | 计划 |
-| --- | --- | --- |
-| TLS 证书 | 需前置 LB 终止，或手工配 `Kestrel:Endpoints` | S2 标准化（证书存储优先） |
-| 服务账户 | 默认 `LocalSystem`，需手工 `sc config` 改 | S2 提供安装脚本 + ACL |
-| 停机排空 | 固定 30 秒 | S2 改为可配置项 |
-| 压测 | 未做 | S3（IIS vs Service 同配置对比） |
-| 真实 SCM 生命周期 | 已在开发机验证命令与启动路径，未做断电/重启恢复演练 | S3 |
+| 项           | 现状                                 | 计划                       |
+| ----------- | ---------------------------------- | ------------------------ |
+| TLS 证书      | 已标准化：`Gateway:Tls`（证书存储优先、pfx 兜底、SNI 多域名） | 已完成（端到端验证）              |
+| 停机排空        | 已可配置：`Gateway:Shutdown:DrainSeconds`（0–600） | 已完成                      |
+| 服务账户        | 默认 `LocalSystem`，需手工 `sc config` 改 | S2 提供安装脚本 + ACL          |
+| 压测          | 未做                                 | S3（IIS vs Service 同配置对比） |
+| 真实 SCM 生命周期 | 已在开发机验证命令与启动路径，未做断电/重启恢复演练         | S3                       |
 
 ---
 
-> 相关：[Windows 服务技术评估](Windows-Service-NewLifeAgent-Assessment.zh-CN.md)（为什么这样设计、与 IIS 的逐项对比） ·
+> 相关：[Windows 服务技术评估](Windows-Service-NewLifeAgent-Assessment.zh-CN.md)（为什么这样设计、与 IIS 的逐项对比） ·  
 > [计划与待办](Roadmap.zh-CN.md)（S2/S3 任务清单）

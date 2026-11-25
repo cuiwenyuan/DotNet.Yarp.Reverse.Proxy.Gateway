@@ -29,6 +29,10 @@ public class GatewayOptions
     public CorrelationIdOptions CorrelationId { get; set; } = new();
     /// <summary>全局并发连接上限（等价 nginx limit_conn），保护后端不被并发打爆。</summary>
     public ConcurrencyLimitOptions ConcurrencyLimit { get; set; } = new();
+    /// <summary>Kestrel 监听端点与 TLS（仅 Windows 服务宿主消费；IIS 由 IIS 终止 TLS）。</summary>
+    public GatewayTlsOptions Tls { get; set; } = new();
+    /// <summary>停止时的连接排空窗口（kestrel 优雅停机 + 服务 StopWork 共用）。</summary>
+    public ShutdownOptions Shutdown { get; set; } = new();
 }
 
 /// <summary>

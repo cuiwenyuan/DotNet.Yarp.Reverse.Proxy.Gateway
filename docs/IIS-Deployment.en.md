@@ -206,6 +206,11 @@ Steps:
 > certificates for different domains on the same IP:443 — functionally equivalent to CCS hostname
 > matching, but certificates still have to be imported and bound one by one.
 
+> **Note: the IIS host ignores the `Gateway:Tls` node in `appsettings.json`** (IIS terminates TLS) and
+> `--test-config` prints an explicit warning about it. That node only affects the Windows Service host —
+> see [deployment guide section 5](Windows-Service-Deployment.en.md). Both hosts share one config file,
+> so do not fill in TLS endpoints here.
+
 ### 5.2 Option B — Centralized Certificate Store (CCS)
 
 Best for: hosting many sites, frequently auto-renewed certificates (Let's Encrypt / ACME), or sharing

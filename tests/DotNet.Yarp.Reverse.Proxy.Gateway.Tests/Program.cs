@@ -1,4 +1,6 @@
 using System.Net;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Text.Json;
 using DotNet.Yarp.Reverse.Proxy.Gateway.Core;
@@ -40,6 +42,12 @@ internal static class Program
         await Run("配置差异：等价配置无差异", TestConfigDiffIdentical);
         await Run("配置差异：识别路由/集群/治理参数变更", TestConfigDiffChanges);
         await Run("配置差异：非法 JSON 报错", TestConfigDiffInvalidJson);
+        await Run("证书解析：pfx 加载（口令走环境变量）", TestCertificateFromPfx);
+        await Run("证书解析：存储未命中时回退到 pfx 并留日志", TestCertificateStoreFallback);
+        await Run("证书解析：空引用/口令缺失给出明确错误", TestCertificateErrors);
+        await Run("TLS 校验：端口/地址/重复绑定/SNI 缺默认证书被拦截", TestTlsValidation);
+        await Run("TLS 校验：过期只告警，IIS 档不加载证书", TestTlsExpiredAndSyntaxOnly);
+        await Run("排空窗口夹取在 0..600 秒", TestShutdownOptions);
 
         Console.WriteLine();
         Console.WriteLine($"Tests: {_passed + _failed}, Passed: {_passed}, Failed: {_failed}");
@@ -781,7 +789,237 @@ internal static class Program
         return Task.CompletedTask;
     }
 
+    // ------------------------------------------------------------------ TLS / 生命周期
+
+    private static Task TestCertificateFromPfx()
+    {
+        var dir = NewTempDir();
+        try
+        {
+            using (var cert = NewSelfSigned("gw.test"))
+                File.WriteAllBytes(Path.Combine(dir, "gw.pfx"), cert.Export(X509ContentType.Pfx, "p@ss-1234"));
+
+            const String envName = "GW_TEST_PFX_PWD";
+            Environment.SetEnvironmentVariable(envName, "p@ss-1234");
+            try
+            {
+                var resolved = CertificateResolver.Resolve(new CertificateReference
+                {
+                    PfxPath = "gw.pfx",                 // 相对路径应按 baseDirectory 解析
+                    PfxPassword = "${" + envName + "}"  // 口令来自环境变量，不落配置文件
+                }, dir);
+
+                Check(resolved.HasPrivateKey, "从 pfx 加载的证书必须带私钥");
+                Check(resolved.Subject.Contains("CN=gw.test", StringComparison.OrdinalIgnoreCase),
+                    "主题应包含 CN=gw.test，实际：" + resolved.Subject);
+                Check(!CertificateResolver.IsExpired(resolved), "刚签发的证书不应被判为过期");
+            }
+            finally
+            {
+                Environment.SetEnvironmentVariable(envName, null);
+            }
+        }
+        finally { TryDelete(dir); }
+        return Task.CompletedTask;
+    }
+
+    private static Task TestCertificateStoreFallback()
+    {
+        var dir = NewTempDir();
+        try
+        {
+            using (var cert = NewSelfSigned("gw-fallback.test"))
+                File.WriteAllBytes(Path.Combine(dir, "gw.pfx"), cert.Export(X509ContentType.Pfx, "pwd"));
+
+            var logs = new List<String>();
+            var resolved = CertificateResolver.Resolve(new CertificateReference
+            {
+                // 存储里不可能存在的主题 + 可用的 pfx → 必须回退成功
+                Subject = "CN=gw-fallback-missing-" + Guid.NewGuid().ToString("N"),
+                StoreName = "My",
+                StoreLocation = "LocalMachine",
+                PfxPath = Path.Combine(dir, "gw.pfx"),
+                PfxPassword = "pwd"
+            }, dir, logs.Add);
+
+            Check(resolved.HasPrivateKey, "存储未命中时必须回退到 pfx 并成功加载");
+            Check(logs.Any(l => l.Contains("回退", StringComparison.Ordinal)),
+                "回退到 pfx 是一种降级，必须留日志而不是静默切换");
+        }
+        finally { TryDelete(dir); }
+        return Task.CompletedTask;
+    }
+
+    private static Task TestCertificateErrors()
+    {
+        // 1) 什么来源都没配：报错要说清"至少需要一种来源"
+        var emptyMessage = AssertThrows(() => CertificateResolver.Resolve(new CertificateReference(), null));
+        Check(emptyMessage.Contains("empty", StringComparison.OrdinalIgnoreCase),
+            "空证书引用应给出 empty 提示，实际：" + emptyMessage);
+
+        var dir = NewTempDir();
+        try
+        {
+            using (var cert = NewSelfSigned("gw-env.test"))
+                File.WriteAllBytes(Path.Combine(dir, "gw.pfx"), cert.Export(X509ContentType.Pfx, "secret"));
+
+            // 2) ${ENV} 未设置：直接说"变量没设"，不要拿空口令去猜（两种错误现象完全一样）
+            var envName = "GW_TEST_MISSING_" + Guid.NewGuid().ToString("N");
+            var missingMessage = AssertThrows(() => CertificateResolver.Resolve(new CertificateReference
+            {
+                PfxPath = Path.Combine(dir, "gw.pfx"),
+                PfxPassword = "${" + envName + "}"
+            }, dir));
+            Check(missingMessage.Contains(envName, StringComparison.Ordinal),
+                "错误信息应包含缺失的环境变量名，实际：" + missingMessage);
+
+            // 3) 口令错误：应提示 pfx 无法加载
+            var wrongMessage = AssertThrows(() => CertificateResolver.Resolve(new CertificateReference
+            {
+                PfxPath = Path.Combine(dir, "gw.pfx"),
+                PfxPassword = "wrong-password"
+            }, dir));
+            Check(wrongMessage.Contains("pfx", StringComparison.OrdinalIgnoreCase),
+                "口令错误应提到 pfx，实际：" + wrongMessage);
+        }
+        finally { TryDelete(dir); }
+        return Task.CompletedTask;
+    }
+
+    private static Task TestTlsValidation()
+    {
+        Check(TlsConfigValidator.Validate(new GatewayTlsOptions { Enabled = false }, null, false, out var ok0, out _),
+            "未启用 TLS 时校验应通过：" + ok0);
+
+        Check(!TlsConfigValidator.Validate(new GatewayTlsOptions { Enabled = true }, null, false, out var e1, out _),
+            "Enabled=true 但无端点必须失败");
+        Check(e1!.Contains("no Endpoints", StringComparison.OrdinalIgnoreCase), "错误应指出没有端点，实际：" + e1);
+
+        var badPort = new GatewayTlsOptions { Enabled = true, Endpoints = new[] { new TlsEndpointOptions { Port = 70000 } } };
+        Check(!TlsConfigValidator.Validate(badPort, null, false, out var e2, out _), "端口越界必须失败");
+        Check(e2!.Contains("out of range", StringComparison.OrdinalIgnoreCase), "错误应指出端口范围，实际：" + e2);
+
+        var badAddress = new GatewayTlsOptions { Enabled = true, Endpoints = new[] { new TlsEndpointOptions { Address = "gw.example.com" } } };
+        Check(!TlsConfigValidator.Validate(badAddress, null, false, out var e3, out _), "监听地址不接受主机名");
+        Check(e3!.Contains("invalid listen address", StringComparison.OrdinalIgnoreCase), "错误应指出地址非法，实际：" + e3);
+
+        var duplicate = new GatewayTlsOptions
+        {
+            Enabled = true,
+            Endpoints = new[] { new TlsEndpointOptions { Port = 443 }, new TlsEndpointOptions { Port = 443 } }
+        };
+        Check(!TlsConfigValidator.Validate(duplicate, null, false, out var e4, out _), "重复监听地址必须失败");
+        Check(e4!.Contains("duplicate", StringComparison.OrdinalIgnoreCase), "错误应指出重复绑定，实际：" + e4);
+
+        var sniWithoutDefault = new GatewayTlsOptions
+        {
+            Enabled = true,
+            Endpoints = new[]
+            {
+                new TlsEndpointOptions
+                {
+                    Port = 443,
+                    Sni = new Dictionary<String, CertificateReference>(StringComparer.OrdinalIgnoreCase)
+                    {
+                        ["a.example.com"] = new CertificateReference { Subject = "CN=a.example.com" }
+                    }
+                }
+            }
+        };
+        Check(!TlsConfigValidator.Validate(sniWithoutDefault, null, false, out var e5, out _), "SNI 缺少默认证书必须失败");
+        Check(e5!.Contains("default Certificate is empty", StringComparison.OrdinalIgnoreCase),
+            "错误应指出缺默认证书，实际：" + e5);
+
+        return Task.CompletedTask;
+    }
+
+    private static Task TestTlsExpiredAndSyntaxOnly()
+    {
+        var dir = NewTempDir();
+        try
+        {
+            using (var cert = NewSelfSigned("gw-expired.test",
+                       DateTimeOffset.UtcNow.AddDays(-30), DateTimeOffset.UtcNow.AddDays(-1)))
+            {
+                File.WriteAllBytes(Path.Combine(dir, "expired.pfx"), cert.Export(X509ContentType.Pfx, "pwd"));
+            }
+
+            var expired = new GatewayTlsOptions
+            {
+                Enabled = true,
+                Endpoints = new[]
+                {
+                    new TlsEndpointOptions
+                    {
+                        Name = "https",
+                        Port = 443,
+                        Certificate = new CertificateReference { PfxPath = "expired.pfx", PfxPassword = "pwd" }
+                    }
+                }
+            };
+
+            // 过期不阻断启动（与 nginx 一致），但必须给出告警
+            Check(TlsConfigValidator.Validate(expired, dir, true, out var e1, out var warnings),
+                "过期证书不应阻断启动：" + e1);
+            Check(warnings.Any(w => w.Contains("expired", StringComparison.OrdinalIgnoreCase)),
+                "过期证书必须产生告警，否则等于静默用一个浏览器会报警的证书");
+
+            // 语法档（IIS 宿主）：证书根本不存在也不影响——TLS 由 IIS 终止
+            var missingCert = new GatewayTlsOptions
+            {
+                Enabled = true,
+                Endpoints = new[]
+                {
+                    new TlsEndpointOptions { Port = 8443, Certificate = new CertificateReference { PfxPath = "no-such-file.pfx" } }
+                }
+            };
+            Check(TlsConfigValidator.Validate(missingCert, dir, resolveCertificates: false, out var e2, out _),
+                "IIS 档只做语法校验，证书缺失不应失败：" + e2);
+            Check(!TlsConfigValidator.Validate(missingCert, dir, resolveCertificates: true, out var e3, out _),
+                "服务宿主档必须真实加载证书并失败");
+            Check(e3!.Contains("Unable to load certificate", StringComparison.OrdinalIgnoreCase),
+                "错误应指出证书加载失败，实际：" + e3);
+        }
+        finally { TryDelete(dir); }
+        return Task.CompletedTask;
+    }
+
+    private static Task TestShutdownOptions()
+    {
+        Equal(TimeSpan.FromSeconds(30), new ShutdownOptions().DrainTimeout, "默认排空窗口应为 30 秒");
+        Equal(TimeSpan.Zero, new ShutdownOptions { DrainSeconds = 0 }.DrainTimeout, "0 表示立即停止");
+        Equal(TimeSpan.Zero, new ShutdownOptions { DrainSeconds = -5 }.DrainTimeout, "负数按 0 处理");
+        Equal(TimeSpan.FromSeconds(ShutdownOptions.MaxDrainSeconds),
+            new ShutdownOptions { DrainSeconds = 9999 }.DrainTimeout, "超过上限按上限处理");
+        Equal(30, new ShutdownOptions().DrainSeconds, "默认值本身不应被改写");
+        return Task.CompletedTask;
+    }
+
     // ------------------------------------------------------------------ 小工具
+
+    /// <summary>生成一张自签名证书（含私钥），用于证书解析测试，不写入系统证书存储。</summary>
+    private static X509Certificate2 NewSelfSigned(String commonName, DateTimeOffset? notBefore = null, DateTimeOffset? notAfter = null)
+    {
+        using var rsa = RSA.Create(2048);
+        var request = new CertificateRequest("CN=" + commonName, rsa, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+        return request.CreateSelfSigned(
+            notBefore ?? DateTimeOffset.UtcNow.AddDays(-1),
+            notAfter ?? DateTimeOffset.UtcNow.AddDays(365));
+    }
+
+    private static String AssertThrows(Action action)
+    {
+        try
+        {
+            action();
+        }
+        catch (Exception ex)
+        {
+            return ex.Message;
+        }
+        throw new InvalidOperationException("期望抛出异常，但调用成功返回了");
+    }
+
     private static List<string> AllHosts(JsonElement routes)
     {
         var list = new List<string>();
