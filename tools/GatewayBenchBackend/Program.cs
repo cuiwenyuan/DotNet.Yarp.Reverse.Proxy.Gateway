@@ -1,0 +1,130 @@
+using System.Collections.Concurrent;
+using System.Diagnostics;
+using System.Text;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Http;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
+
+// ---------------------------------------------------------------------------
+// 压测用后端（零 NuGet，只依赖框架引用）。
+//
+// 存在的意义：给网关压测提供三个"形状"确定的上游，避免用真实业务系统压测
+// 时把后端的抖动、GC、业务逻辑混进网关开销里。
+//   1) /api/echo   —— 小 JSON（约 60 字节，低于压缩阈值），代表典型 API 调用
+//   2) /api/file   —— 大响应（默认 1MB，可由 bytes 指定），代表文件下载
+//   3) /api/stream —— SSE 长连接（间隔可控的事件流），代表推送/长连接场景
+// 另外 /health 供网关主动健康检查与编排脚本探活。
+//
+// 用法：dotnet run --project tools/GatewayBenchBackend -c Release -- --port 5101
+// ---------------------------------------------------------------------------
+
+var port = 5101;
+for (var i = 0; i < args.Length; i++)
+{
+    if (args[i] is "--port" && i + 1 < args.Length) port = int.Parse(args[++i]);
+}
+
+var builder = WebApplication.CreateBuilder(new WebApplicationOptions { Args = Array.Empty<string>() });
+builder.WebHost.UseUrls($"http://127.0.0.1:{port}");
+// 压测时日志本身就是瓶颈：每请求一条 Information 会把吞吐压成日志的吞吐。
+builder.Logging.SetMinimumLevel(LogLevel.Warning);
+
+var app = builder.Build();
+
+app.MapGet("/health", (HttpContext ctx) =>
+{
+    ctx.Response.ContentType = "text/plain";
+    return ctx.Response.WriteAsync("ok");
+});
+
+// 场景一：小 JSON。刻意压到 60 字节左右，用来验证"小响应不该被压缩"的阈值逻辑。
+app.MapGet("/api/echo", async (HttpContext ctx) =>
+{
+    var body = Encoding.UTF8.GetBytes("{\"ok\":true,\"id\":1,\"msg\":\"hello gateway\",\"seq\":" + Environment.TickCount64 % 100000 + "}");
+    ctx.Response.ContentType = "application/json; charset=utf-8";
+    ctx.Response.ContentLength = body.Length;
+    await ctx.Response.Body.WriteAsync(body);
+});
+
+// 场景二：大响应。type=bin（默认）不可压缩，type=text 高度可压缩，
+// 两者对比能直接看出压缩开关在带宽与 CPU 上的取舍。
+app.MapGet("/api/file", async (HttpContext ctx) =>
+{
+    var size = 1024 * 1024;
+    if (int.TryParse(ctx.Request.Query["bytes"], out var requested)) size = Math.Clamp(requested, 1, 64 * 1024 * 1024);
+    var asText = string.Equals(ctx.Request.Query["type"], "text", StringComparison.OrdinalIgnoreCase);
+
+    var payload = PayloadCache.Get(size, asText);
+    ctx.Response.ContentType = asText ? "text/plain; charset=utf-8" : "application/octet-stream";
+    ctx.Response.ContentLength = payload.Length;
+    await ctx.Response.Body.WriteAsync(payload);
+});
+
+// 场景三：SSE 长连接。连接建立后按 interval 毫秒持续推送，共 count 条后关闭。
+app.MapGet("/api/stream", async (HttpContext ctx) =>
+{
+    var interval = 20;
+    if (int.TryParse(ctx.Request.Query["interval"], out var requestedInterval)) interval = Math.Clamp(requestedInterval, 1, 5000);
+    var count = 50;
+    if (int.TryParse(ctx.Request.Query["count"], out var requestedCount)) count = Math.Clamp(requestedCount, 1, 100000);
+
+    ctx.Response.ContentType = "text/event-stream";
+    ctx.Response.Headers["Cache-Control"] = "no-cache";
+    ctx.Response.Headers["X-Accel-Buffering"] = "no";
+
+    var aborted = ctx.RequestAborted;
+    try
+    {
+        for (var i = 0; i < count; i++)
+        {
+            if (aborted.IsCancellationRequested) break;
+            await ctx.Response.WriteAsync($"data: {{\"seq\":{i},\"ts\":{Stopwatch.GetTimestamp()}}}\n\n", aborted);
+            await ctx.Response.Body.FlushAsync(aborted);
+            if (i < count - 1) await Task.Delay(interval, aborted);
+        }
+    }
+    catch (OperationCanceledException)
+    {
+        // 客户端主动断开是长连接场景的常态，不算错误。
+    }
+});
+
+app.Run();
+
+/// <summary>大响应体缓存：按 (大小, 是否文本) 预生成一次，避免每请求都分配一块新数组，把 GC 混进压测结果。</summary>
+internal static class PayloadCache
+{
+    private static readonly ConcurrentDictionary<(int Size, Boolean Text), Byte[]> Cache = new();
+
+    public static Byte[] Get(Int32 size, Boolean asText) =>
+        Cache.GetOrAdd((size, asText), key => Build(key.Size, key.Text));
+
+    private static Byte[] Build(Int32 size, Boolean asText)
+    {
+        var buffer = new Byte[size];
+        if (!asText)
+        {
+            // 二进制：伪随机，几乎不可压缩，代表图片/压缩包/视频这类流量。
+            var state = 12345u;
+            for (var i = 0; i < size; i++)
+            {
+                state = state * 1103515245 + 12345;
+                buffer[i] = (Byte)(state >> 16);
+            }
+            return buffer;
+        }
+
+        // 文本：重复的 JSON 行，gzip 压缩比通常能到 20~40 倍，代表 HTML/JSON/JS 这类资源。
+        var line = Encoding.UTF8.GetBytes("{\"id\":12345,\"name\":\"gateway-benchmark\",\"tag\":\"compressible\"}\n");
+        var offset = 0;
+        while (offset < size)
+        {
+            var copy = Math.Min(line.Length, size - offset);
+            Buffer.BlockCopy(line, 0, buffer, offset, copy);
+            offset += copy;
+        }
+        return buffer;
+    }
+}

@@ -463,8 +463,8 @@ Example:
 | `ProxyLogging:Enabled` | `true` | Log proxy detail |
 | `ProxyLogging:MaxBodyBytes` | `65536` | Max body read size (bytes); larger bodies are truncated |
 | `ProxyLogging:LogRequestHeaders` | `false` | Log request headers |
-| `ProxyLogging:LogRequestBody` | `true` | Log request body |
-| `ProxyLogging:LogResponseBody` | `true` | Log response body (uses MemoryStream to take over Response.Body; disable for large responses) |
+| `ProxyLogging:LogRequestBody` | `false` | Log request body (off by default: one full copy per request plus sensitive fields on disk) |
+| `ProxyLogging:LogResponseBody` | `false` | Log response body (off by default: takes over `Response.Body` with a MemoryStream, costing memory and TTFB on large responses) |
 | `ProxyLogging:IgnoreStatusCodes` | `[]` | Skip logging for these status codes (e.g. `304`) |
 | `ProxyLogging:Json` | `false` | Emit single-line JSON proxy logs (ELK/Loki friendly) |
 | `ProxyLogging:BodyLogRules` | `[]` | Fine-grained body-log rules: `[{PathContains:"/api/login",StatusCodes:[200]}]`; when non-empty only matching requests log the body |
@@ -487,8 +487,13 @@ Example:
 | `Tls:Enabled` | `false` | **Windows Service host only**: the process owns Kestrel binding (the IIS host ignores it — IIS terminates TLS); once enabled, `--urls`/`ASPNETCORE_URLS` are ignored. See the [deployment guide](docs/Windows-Service-Deployment.en.md#52-host-owned-tls-certificate-store-first-pfx-as-fallback) |
 | `Tls:Endpoints` | `[]` | Endpoint array: `Address`/`Port`/`Certificate` (store `Subject` or `Thumbprint` + `StoreName`/`StoreLocation`, pfx fallback) / `Sni` (multi-host on one port) |
 | `Shutdown:DrainSeconds` | `30` | Drain window on stop (seconds, 0–600): drives both `HostOptions.ShutdownTimeout` and `ServiceBase.StopWork`; long-lived connections (SSE/WebSocket) use it to finish |
+| `Compression:Enabled` | `true` | Enable response compression (equivalent to nginx `gzip`) |
+| `Compression:MinimumBodyBytes` | `1024` | Minimum body size to compress (nginx `gzip_min_length`); smaller responses pass through untouched; `0` disables the threshold |
+| `Compression:Level` | `Fastest` | `Fastest`/`Optimal`/`NoCompression` (`SmallestSize` on .NET 7+); the gateway defaults to `Fastest` |
+| `Compression:MimeTypes` | see below | Compressible MIME allow-list, matched on media type; `text/event-stream` is deliberately absent so SSE keeps streaming |
+| `Compression:EnableForHttps` | `true` | Also compress over HTTPS (the framework defaults to `false`; `true` here for consistent behaviour) |
 
-**Runtime robustness**: the loopback addresses `127.0.0.1` and `::1` are trusted for `X-Forwarded-*`, so IP filtering and per-IP rate limiting see the real client behind IIS ANCM. Unhandled exceptions are logged and returned as JSON 500 (an already-started response is left untouched). ProxyLogging / Retry / ResponseCache skip full buffering for known responses above 8 MB; cache metadata and body share one entry, and expired entries are reclaimed when the cache is full.
+**Runtime robustness**: the loopback addresses `127.0.0.1` and `::1` are trusted for `X-Forwarded-*`, so IP filtering and per-IP rate limiting see the real client behind IIS ANCM. Unhandled exceptions are logged and returned as JSON 500 (an already-started response is left untouched). ResponseCache skips full buffering for known responses above 8 MB; cache metadata and body share one entry, and expired entries are reclaimed when the cache is full. **Retry buffers only a ≤64 KB prefix and only for retryable status codes** (200 responses pass through with zero copies), so SSE, large downloads and chunked push stay streaming.
 
 #### Governance metrics (`/metrics`)
 
@@ -633,7 +638,9 @@ See **[System Architecture (English)](docs/Architecture.en.md)** /
 **[nginx → Gateway Migration Guide (English)](docs/Nginx-to-Gateway-Migration.en.md)** /
 **[nginx → 网关迁移对照（中文）](docs/Nginx-to-Gateway-Migration.md)** for migration from nginx,
 **[Competitive Analysis (English)](docs/Competitive-Analysis.en.md)** /
-**[竞品分析（中文）](docs/Competitive-Analysis.zh-CN.md)** for the competitive landscape, and
+**[竞品分析（中文）](docs/Competitive-Analysis.zh-CN.md)** for the competitive landscape,
+**[Performance Baseline and P0 Optimizations (English)](docs/Performance-Baseline.en.md)** /
+**[性能基线与 P0 优化（中文）](docs/Performance-Baseline.zh-CN.md)** for the benchmark baseline, and
 **[IIS Deployment Guide (English)](docs/IIS-Deployment.en.md)** /
 **[IIS 安装部署指南（中文）](docs/IIS-Deployment.zh-CN.md)** for the deployment steps,
 Use **[Windows Service Deployment Guide (English)](docs/Windows-Service-Deployment.en.md)** /

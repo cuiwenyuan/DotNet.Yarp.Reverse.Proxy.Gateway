@@ -281,6 +281,8 @@ DotNet.Yarp.Reverse.Proxy.Gateway/   # 仓库根（本地工作目录名可能�
 │       └── Config/Agent.config           # 服务元数据与健康阈值（管理面板默认关闭）
 ├── scripts/
 │   ├── verify.ps1                        # 验收脚本
+│   ├── benchmark.ps1                     # 三场景压测基线（直连 vs 经网关）
+│   ├── bench.appsettings.json            # 压测专用配置（放开限流、关缓存，隔离变量）
 │   ├── echo_backend.py                   # 冒烟后端（web 集群）
 │   ├── smoke_api_5101.py                 # 冒烟后端（api 集群，重试链路验证）
 │   └── redir_backend.py                  # 冒烟后端（Location 改写验证）
@@ -298,6 +300,8 @@ DotNet.Yarp.Reverse.Proxy.Gateway/   # 仓库根（本地工作目录名可能�
     ├── Windows-Service-Deployment.zh-CN.md              # Windows 服务部署指南（中文）
     ├── Windows-Service-Deployment.en.md                 # Windows Service Deployment (English)
     ├── Roadmap.zh-CN.md                  # 计划与待办：已批准待触发 / 待评估（中文）
+    ├── Performance-Baseline.zh-CN.md     # 性能基线与 P0 优化：实测数据 + 复现方法（中文）
+    ├── Performance-Baseline.en.md        # Performance Baseline and P0 Optimizations (English)
     └── Roadmap.en.md                     # Roadmap and Backlog (English)
 ```
 
@@ -441,8 +445,8 @@ DotNet.Yarp.Reverse.Proxy.Gateway/   # 仓库根（本地工作目录名可能�
 | `ProxyLogging:Enabled` | `true` | 是否记录代理详情日志 |
 | `ProxyLogging:MaxBodyBytes` | `65536` | 请求/响应体读取上限（字节），超出截断 |
 | `ProxyLogging:LogRequestHeaders` | `false` | 是否记录请求头 |
-| `ProxyLogging:LogRequestBody` | `true` | 是否记录请求体 |
-| `ProxyLogging:LogResponseBody` | `true` | 是否记录响应体（会用 MemoryStream 接管 Response.Body，大响应按需关闭） |
+| `ProxyLogging:LogRequestBody` | `false` | 是否记录请求体（默认关：每请求一次全量拷贝 + 敏感字段落盘） |
+| `ProxyLogging:LogResponseBody` | `false` | 是否记录响应体（默认关：会用 MemoryStream 接管 Response.Body，大响应同时压内存与首字节延迟） |
 | `ProxyLogging:IgnoreStatusCodes` | `[]` | 命中这些状态码的请求不写日志（如填 `304`） |
 | `ProxyLogging:Json` | `false` | 代理日志是否输出单行 JSON（ELK/Loki 友好） |
 | `ProxyLogging:BodyLogRules` | `[]` | 细粒度请求体日志规则：`[{PathContains:"/api/login",StatusCodes:[200]}]`；非空时仅命中（路径包含+状态码）才记录请求体 |
@@ -465,8 +469,13 @@ DotNet.Yarp.Reverse.Proxy.Gateway/   # 仓库根（本地工作目录名可能�
 | `Tls:Enabled` | `false` | **仅 Windows 服务宿主**：由本进程接管 Kestrel 监听（IIS 宿主忽略，TLS 由 IIS 终止）；启用后 `--urls`/`ASPNETCORE_URLS` 被忽略。详见[服务部署指南](docs/Windows-Service-Deployment.zh-CN.md#52-自管-tls证书存储优先pfx-兜底) |
 | `Tls:Endpoints` | `[]` | 监听端点数组：`Address`/`Port`/`Certificate`（存储 `Subject` 或 `Thumbprint` + `StoreName`/`StoreLocation`，pfx 兜底）/`Sni`（同端口多域名） |
 | `Shutdown:DrainSeconds` | `30` | 停止时的连接排空窗口（秒，0–600）：同时驱动 `HostOptions.ShutdownTimeout` 与 `ServiceBase.StopWork`，长连接/SSE/WebSocket 靠它收尾 |
+| `Compression:Enabled` | `true` | 是否启用响应压缩（等价 nginx `gzip`） |
+| `Compression:MinimumBodyBytes` | `1024` | 最小压缩体积（等价 `gzip_min_length`）：小于该值的响应原样透传，避免"越压越大"；`0`=不设阈值 |
+| `Compression:Level` | `Fastest` | 压缩级别 `Fastest`/`Optimal`/`NoCompression`（net7+ 另有 `SmallestSize`）；网关默认 `Fastest` |
+| `Compression:MimeTypes` | 见下 | 可压缩 MIME 白名单（精确匹配 media type）；`text/event-stream` 刻意不包含，保证 SSE 流式 |
+| `Compression:EnableForHttps` | `true` | HTTPS 下是否也压缩（框架默认 `false`，这里默认 `true` 保持行为一致） |
 
-**运行期鲁棒性**：默认信任本机 `127.0.0.1` / `::1` 的 `X-Forwarded-*`，使 IIS ANCM 后的 IP 黑白名单与 per-IP 限流能还原真实客户端；未处理异常统一记录并返回 JSON 500（响应已开始时不改写）；ProxyLogging / Retry / ResponseCache 对已知超过 8MB 的响应不做全量缓冲，缓存元数据与响应体存于同一条目并在满额时回收过期项。
+**运行期鲁棒性**：默认信任本机 `127.0.0.1` / `::1` 的 `X-Forwarded-*`，使 IIS ANCM 后的 IP 黑白名单与 per-IP 限流能还原真实客户端；未处理异常统一记录并返回 JSON 500（响应已开始时不改写）；ResponseCache 对已知超过 8MB 的响应不做全量缓冲，缓存元数据与响应体存于同一条目并在满额时回收过期项；**Retry 只对可重试状态码缓冲 ≤64KB 前缀**（200 响应零拷贝直通），SSE / 大文件 / 分块推送保持流式。
 
 #### 治理指标（`/metrics`）
 
@@ -608,6 +617,8 @@ nginx 迁移对照见 **[nginx → 网关迁移对照（中文）](docs/Nginx-to
 **[nginx → Gateway Migration Guide (English)](docs/Nginx-to-Gateway-Migration.en.md)**；
 竞品分析见 **[竞品分析（中文）](docs/Competitive-Analysis.zh-CN.md)** /
 **[Competitive Analysis (English)](docs/Competitive-Analysis.en.md)**；
+性能基线与 P0/P2 优化见 **[性能基线与 P0 优化（中文）](docs/Performance-Baseline.zh-CN.md)** /
+**[Performance Baseline and P0 Optimizations (English)](docs/Performance-Baseline.en.md)**；
 部署步骤详见 **[IIS 安装部署指南（中文）](docs/IIS-Deployment.zh-CN.md)** /
 **[IIS Deployment Guide (English)](docs/IIS-Deployment.en.md)**；
 若考虑改为 Windows 服务（NewLife.Agent）托管，见

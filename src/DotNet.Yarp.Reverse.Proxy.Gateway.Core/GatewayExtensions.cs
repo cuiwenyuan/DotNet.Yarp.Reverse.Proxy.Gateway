@@ -33,6 +33,7 @@ public static class GatewayExtensions
         services.AddSingleton(options.NginxAccessLog);
         services.AddSingleton(options.CorrelationId);
         services.AddSingleton(options.ConcurrencyLimit);
+        services.AddSingleton(options.Compression);
         services.AddSingleton<NginxAccessLogWriter>();
         services.AddSingleton<SimpleMemoryCache>();
 
@@ -109,6 +110,16 @@ public static class GatewayExtensions
     public static IApplicationBuilder UseGatewayAccessLog(this IApplicationBuilder app)
     {
         return app.UseMiddleware<NginxAccessLogMiddleware>();
+    }
+
+    /// <summary>
+    /// 响应压缩中间件（gzip + 最小体积阈值，等价 nginx gzip / gzip_min_length / gzip_types）。
+    /// 应挂在日志与治理外层：压缩对客户端可见，日志与缓存仍应记录原始字节。
+    /// 不接管 WebSocket 升级请求与不可压缩 MIME。
+    /// </summary>
+    public static IApplicationBuilder UseGatewayCompression(this IApplicationBuilder app)
+    {
+        return app.UseMiddleware<ThresholdResponseCompressionMiddleware>();
     }
 
     /// <summary>

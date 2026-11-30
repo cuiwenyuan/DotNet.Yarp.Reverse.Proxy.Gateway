@@ -85,7 +85,8 @@ public static class ConfigValidator
                 ("Gateway:Cache:MaxCacheEntries", 1),
                 ("Gateway:Retry:MaxRetries", 0),
                 ("Gateway:CircuitBreaker:FailureThreshold", 1),
-                ("Gateway:Shutdown:DrainSeconds", 0)
+                ("Gateway:Shutdown:DrainSeconds", 0),
+                ("Gateway:Compression:MinimumBodyBytes", 0)
             };
             foreach (var (path, min) in numericSettings)
             {
@@ -107,6 +108,17 @@ public static class ConfigValidator
             {
                 error = $"Invalid gateway setting Gateway:Shutdown:DrainSeconds='{drainRaw}' "
                       + $"(must be <= {ShutdownOptions.MaxDrainSeconds})";
+                return false;
+            }
+
+            // 压缩级别按名字解析（不写死枚举：net6 没有 SmallestSize，写死会让 net6 目标编不过）。
+            // 拼错时运行期会静默回落到 Fastest，运维以为改成了 Optimal 却毫无效果，因此在这里拦下。
+            var compressionLevel = config["Gateway:Compression:Level"];
+            if (!String.IsNullOrEmpty(compressionLevel)
+                && !Enum.TryParse<System.IO.Compression.CompressionLevel>(compressionLevel, ignoreCase: true, out _))
+            {
+                error = $"Invalid gateway setting Gateway:Compression:Level='{compressionLevel}' "
+                      + "(expected Fastest / Optimal / NoCompression, or SmallestSize on .NET 7+)";
                 return false;
             }
 

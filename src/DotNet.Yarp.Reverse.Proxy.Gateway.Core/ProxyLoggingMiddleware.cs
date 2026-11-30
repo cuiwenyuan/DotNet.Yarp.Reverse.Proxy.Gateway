@@ -20,6 +20,9 @@ namespace DotNet.Yarp.Reverse.Proxy.Gateway.Core;
 ///   1) 请求体：EnableBuffering 后读取并复位流位置，下游（YARP/认证）仍可正常读取。
 ///   2) 响应体：用 MemoryStream 接管 Response.Body，下游写入后读取日志，再拷回原始流。
 ///   3) WebSocket/gRPC 升级请求不接管响应体，避免破坏双向流。
+/// 性能取舍：以上 1)2) 都是"每请求一次全量内存拷贝 + UTF-8 解码 + 日志落盘"，
+/// 属于典型的吞吐杀手，因此 LogRequestBody / LogResponseBody 默认关闭，
+/// 默认路径只记录元数据（方法/URL/IP/状态码/耗时），不触碰请求流与响应流。
 /// 该中间件注册在治理管线最外层、YARP 之前，因此能完整包裹"请求 -> 后端代理 -> 响应"。
 /// </summary>
 public class ProxyLoggingMiddleware

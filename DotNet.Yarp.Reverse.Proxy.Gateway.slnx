@@ -6,6 +6,8 @@
     <Project Path="src/DotNet.Yarp.Reverse.Proxy.Gateway.Web/DotNet.Yarp.Reverse.Proxy.Gateway.Web.csproj" />
   </Folder>
   <Folder Name="/tools/">
+    <Project Path="tools/GatewayBench/GatewayBench.csproj" />
+    <Project Path="tools/GatewayBenchBackend/GatewayBenchBackend.csproj" />
     <Project Path="tools/NginxConfigConverter.UI/NginxConfigConverter.UI.csproj" />
   </Folder>
   <Folder Name="/tests/">

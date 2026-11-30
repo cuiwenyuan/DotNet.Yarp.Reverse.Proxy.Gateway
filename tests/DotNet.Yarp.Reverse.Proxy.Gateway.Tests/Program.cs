@@ -1,3 +1,4 @@
+using System.IO.Compression;
 using System.Net;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
@@ -5,6 +6,7 @@ using System.Text;
 using System.Text.Json;
 using DotNet.Yarp.Reverse.Proxy.Gateway.Core;
 using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Http.Features;
 
 namespace DotNet.Yarp.Reverse.Proxy.Gateway.Tests;
 
@@ -48,6 +50,15 @@ internal static class Program
         await Run("TLS 校验：端口/地址/重复绑定/SNI 缺默认证书被拦截", TestTlsValidation);
         await Run("TLS 校验：过期只告警，IIS 档不加载证书", TestTlsExpiredAndSyntaxOnly);
         await Run("排空窗口夹取在 0..600 秒", TestShutdownOptions);
+        await Run("压缩：低于阈值的响应原样透传", TestCompressionSkipsSmallBody);
+        await Run("压缩：超过阈值按 gzip 压缩并清除 Content-Length", TestCompressionCompressesLargeBody);
+        await Run("压缩：客户端不支持 gzip 时不接管响应体", TestCompressionSkipsWithoutGzip);
+        await Run("压缩：已有编码/不可压 MIME/无正文状态码不接管", TestCompressionSkipsIneligible);
+        await Run("压缩：阈值 0 恢复“一律压缩”语义", TestCompressionZeroThreshold);
+        await Run("压缩：收尾全程异步写（同步写会丢 gzip 尾帧）", TestCompressionFinishesWithAsyncWrites);
+        await Run("代理日志体记录默认关闭", TestProxyLoggingDefaults);
+        await Run("重试：200 响应边写边到达（不做整段缓冲）", TestRetryStreamsSuccessResponse);
+        await Run("重试：可重试状态码仍会换节点重放", TestRetryReplaysRetryableStatus);
 
         Console.WriteLine();
         Console.WriteLine($"Tests: {_passed + _failed}, Passed: {_passed}, Failed: {_failed}");
@@ -995,8 +1006,312 @@ internal static class Program
         return Task.CompletedTask;
     }
 
-    // ------------------------------------------------------------------ 小工具
+    // ------------------------------------------------------------------ 压缩阈值
 
+    private const string JsonContentType = "application/json; charset=utf-8";
+
+    /// <summary>跑一遍压缩中间件，返回（上下文, 最终写出的字节）。</summary>
+    private static async Task<(DefaultHttpContext Context, byte[] Body)> RunCompressionAsync(
+        CompressionOptions options, Func<HttpContext, Task> writeBody, string acceptEncoding = "gzip")
+    {
+        var context = new DefaultHttpContext();
+        var output = new MemoryStream();
+        context.Features.Set<IHttpResponseBodyFeature>(new StreamResponseBodyFeature(output));
+        context.Request.Method = "GET";
+        context.Request.Path = "/api/data";
+        if (acceptEncoding.Length > 0) context.Request.Headers["Accept-Encoding"] = acceptEncoding;
+
+        var middleware = new ThresholdResponseCompressionMiddleware(c => writeBody(c), options);
+        await middleware.Invoke(context);
+        return (context, output.ToArray());
+    }
+
+    private static byte[] Gunzip(byte[] data)
+    {
+        using var input = new MemoryStream(data);
+        using var gzip = new GZipStream(input, CompressionMode.Decompress);
+        using var output = new MemoryStream();
+        gzip.CopyTo(output);
+        return output.ToArray();
+    }
+
+    private static async Task TestCompressionSkipsSmallBody()
+    {
+        var payload = Encoding.UTF8.GetBytes("{\"ok\":true}");
+
+        // 情形一：Content-Length 已知且小于阈值。
+        var (known, knownBody) = await RunCompressionAsync(new CompressionOptions(), c =>
+        {
+            c.Response.ContentType = JsonContentType;
+            c.Response.ContentLength = payload.Length;
+            return c.Response.Body.WriteAsync(payload.AsMemory()).AsTask();
+        });
+        Check(!known.Response.Headers.ContainsKey("Content-Encoding"), "小响应不应被子压缩");
+        Equal(payload.Length, knownBody.Length, "小响应应原样透传给客户端");
+
+        // 情形二：长度未知（chunked）但实际很小——靠缓冲判定，同样不应压缩。
+        var (chunked, chunkedBody) = await RunCompressionAsync(new CompressionOptions(), async c =>
+        {
+            c.Response.ContentType = JsonContentType;
+            await c.Response.Body.WriteAsync(payload.AsMemory());
+        });
+        Check(!chunked.Response.Headers.ContainsKey("Content-Encoding"), "chunked 小响应也不应被压缩");
+        Equal(payload.Length, chunkedBody.Length, "chunked 小响应应原样透传");
+    }
+
+    private static async Task TestCompressionCompressesLargeBody()
+    {
+        var payload = new byte[4096];
+        for (var i = 0; i < payload.Length; i++) payload[i] = (byte)('a' + i % 26);
+
+        // 情形一：Content-Length 已知且超过阈值——走零缓冲路径。
+        var (known, knownBody) = await RunCompressionAsync(new CompressionOptions(), c =>
+        {
+            c.Response.ContentType = JsonContentType;
+            c.Response.ContentLength = payload.Length;
+            return c.Response.Body.WriteAsync(payload.AsMemory()).AsTask();
+        });
+        Equal("gzip", known.Response.Headers["Content-Encoding"].ToString(), "大响应应标记 gzip");
+        Check(known.Response.ContentLength is null, "压缩后必须清除 Content-Length，否则客户端会按原长度卡住");
+        Check(knownBody.Length < payload.Length, $"压缩后体积应更小（原始 {payload.Length}，实际 {knownBody.Length}）");
+        Check(Gunzip(knownBody).SequenceEqual(payload), "解压结果必须与原响应体一致");
+        Check(known.Response.Headers["Vary"].ToString().Contains("Accept-Encoding", StringComparison.Ordinal),
+            "应声明 Vary: Accept-Encoding，避免缓存把压缩版发给不支持的客户端");
+
+        // 情形二：长度未知，分多块写入——必须先缓冲到阈值，再一次性切到 gzip。
+        var (chunked, chunkedBody) = await RunCompressionAsync(new CompressionOptions(), async c =>
+        {
+            c.Response.ContentType = JsonContentType;
+            for (var offset = 0; offset < payload.Length; offset += 512)
+            {
+                await c.Response.Body.WriteAsync(payload.AsMemory(offset, Math.Min(512, payload.Length - offset)));
+            }
+        });
+        Equal("gzip", chunked.Response.Headers["Content-Encoding"].ToString(), "chunked 大响应应标记 gzip");
+        Check(Gunzip(chunkedBody).SequenceEqual(payload), "分块写入的响应解压后必须与原始字节完全一致");
+    }
+
+    private static async Task TestCompressionSkipsWithoutGzip()
+    {
+        var payload = new byte[4096];
+        foreach (var acceptEncoding in new[] { "", "identity", "br", "gzip;q=0", "deflate, gzip;q=0" })
+        {
+            var (context, body) = await RunCompressionAsync(new CompressionOptions(), c =>
+            {
+                c.Response.ContentType = JsonContentType;
+                c.Response.ContentLength = payload.Length;
+                return c.Response.Body.WriteAsync(payload.AsMemory()).AsTask();
+            }, acceptEncoding);
+
+            Check(!context.Response.Headers.ContainsKey("Content-Encoding"),
+                $"Accept-Encoding='{acceptEncoding}' 时不应压缩");
+            Equal(payload.Length, body.Length, $"Accept-Encoding='{acceptEncoding}' 时应原样透传");
+        }
+
+        // 通配符与带权重的 gzip 都应视为可压缩。
+        foreach (var acceptEncoding in new[] { "*", "gzip;q=0.8", "br;q=1, gzip;q=0.5" })
+        {
+            var (context, _) = await RunCompressionAsync(new CompressionOptions(), c =>
+            {
+                c.Response.ContentType = JsonContentType;
+                c.Response.ContentLength = payload.Length;
+                return c.Response.Body.WriteAsync(payload.AsMemory()).AsTask();
+            }, acceptEncoding);
+            Equal("gzip", context.Response.Headers["Content-Encoding"].ToString(),
+                $"Accept-Encoding='{acceptEncoding}' 应压缩");
+        }
+    }
+
+    private static async Task TestCompressionSkipsIneligible()
+    {
+        var payload = new byte[4096];
+
+        // 上游已经压过了（br/gzip），再压一层只会让体积变大且客户端解不开。
+        var (preEncoded, _) = await RunCompressionAsync(new CompressionOptions(), c =>
+        {
+            c.Response.ContentType = JsonContentType;
+            c.Response.Headers["Content-Encoding"] = "br";
+            return c.Response.Body.WriteAsync(payload.AsMemory()).AsTask();
+        });
+        Equal("br", preEncoded.Response.Headers["Content-Encoding"].ToString(), "不应覆盖已有的 Content-Encoding");
+
+        // SSE 是增量推送的长连接，压缩会让首字节不可控，默认 MIME 列表刻意不含 text/event-stream。
+        var (sse, _) = await RunCompressionAsync(new CompressionOptions(), c =>
+        {
+            c.Response.ContentType = "text/event-stream";
+            return c.Response.Body.WriteAsync(payload.AsMemory()).AsTask();
+        });
+        Check(!sse.Response.Headers.ContainsKey("Content-Encoding"), "text/event-stream 不应被压缩");
+
+        // 无正文状态码。
+        var (noContent, _) = await RunCompressionAsync(new CompressionOptions(), c =>
+        {
+            c.Response.StatusCode = 204;
+            c.Response.ContentType = JsonContentType;
+            return Task.CompletedTask;
+        });
+        Check(!noContent.Response.Headers.ContainsKey("Content-Encoding"), "204 不应设置 Content-Encoding");
+
+        // 分段响应（Content-Range）压缩会破坏 Range 语义。
+        var (ranged, _) = await RunCompressionAsync(new CompressionOptions(), c =>
+        {
+            c.Response.ContentType = JsonContentType;
+            c.Response.ContentLength = payload.Length;
+            c.Response.Headers["Content-Range"] = "bytes 0-4095/9000";
+            return c.Response.Body.WriteAsync(payload.AsMemory()).AsTask();
+        });
+        Check(!ranged.Response.Headers.ContainsKey("Content-Encoding"), "带 Content-Range 的响应不应被压缩");
+    }
+
+    private static async Task TestCompressionZeroThreshold()
+    {
+        // MinimumBodyBytes=0 等价于"不设阈值"，用于需要与老行为完全对齐的部署。
+        var payload = Encoding.UTF8.GetBytes("tiny");
+        var (context, body) = await RunCompressionAsync(new CompressionOptions { MinimumBodyBytes = 0 }, c =>
+        {
+            c.Response.ContentType = JsonContentType;
+            c.Response.ContentLength = payload.Length;
+            return c.Response.Body.WriteAsync(payload.AsMemory()).AsTask();
+        });
+
+        Equal("gzip", context.Response.Headers["Content-Encoding"].ToString(), "阈值 0 时小响应也应压缩");
+        Check(Gunzip(body).SequenceEqual(payload), "解压结果必须与原响应体一致");
+    }
+
+    private static async Task TestCompressionFinishesWithAsyncWrites()
+    {
+        // 回归用例：GZipStream.Dispose() 会用同步 Write 写尾帧，Kestrel 的 HttpResponseStream
+        // 在异步管道里会把这几个字节丢掉，线上表现是"curl 正常 200、gzip 却缺结束标记、解压直接 EOF"。
+        // 这里用一条禁止同步写的流把契约钉死：压缩路径从缓冲到收尾必须全程异步写。
+        var payload = new byte[8192];
+        for (var i = 0; i < payload.Length; i++) payload[i] = (byte)('a' + i % 26);
+
+        var context = new DefaultHttpContext();
+        var sink = new AsyncOnlyStream();
+        context.Features.Set<IHttpResponseBodyFeature>(new StreamResponseBodyFeature(sink));
+        context.Request.Method = "GET";
+        context.Request.Headers["Accept-Encoding"] = "gzip";
+
+        var middleware = new ThresholdResponseCompressionMiddleware(async c =>
+        {
+            c.Response.ContentType = JsonContentType;
+            // 分块写入且每块都小于阈值，强制走"缓冲 → 达阈值 → 灌入 gzip"这条最容易出错的路径。
+            for (var offset = 0; offset < payload.Length; offset += 256)
+            {
+                await c.Response.Body.WriteAsync(payload.AsMemory(offset, Math.Min(256, payload.Length - offset)));
+            }
+        }, new CompressionOptions());
+
+        await middleware.Invoke(context);
+
+        Equal("gzip", context.Response.Headers["Content-Encoding"].ToString(), "应压缩");
+        Check(Gunzip(sink.ToArray()).SequenceEqual(payload), "gzip 必须完整（含结束标记），解压后与原始字节一致");
+    }
+
+    /// <summary>只允许异步写的流：任何同步写/同步刷都会抛错，用来暴露"同步写 Kestrel"的隐患。</summary>
+    private sealed class AsyncOnlyStream : Stream
+    {
+        private readonly MemoryStream _inner = new();
+
+        public Byte[] ToArray() => _inner.ToArray();
+
+        public override Boolean CanRead => false;
+        public override Boolean CanSeek => false;
+        public override Boolean CanWrite => true;
+        public override Int64 Length => _inner.Length;
+        public override Int64 Position { get => _inner.Position; set => throw new NotSupportedException(); }
+
+        public override void Flush() => throw new InvalidOperationException("不允许同步 Flush");
+        public override Task FlushAsync(CancellationToken cancellationToken) => _inner.FlushAsync(cancellationToken);
+
+        public override Int32 Read(Byte[] buffer, Int32 offset, Int32 count) => throw new NotSupportedException();
+        public override Int64 Seek(Int64 offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(Int64 value) => throw new NotSupportedException();
+
+        public override void Write(Byte[] buffer, Int32 offset, Int32 count)
+            => throw new InvalidOperationException("不允许同步 Write");
+
+        public override void Write(ReadOnlySpan<Byte> buffer)
+            => throw new InvalidOperationException("不允许同步 Write");
+
+        public override ValueTask WriteAsync(ReadOnlyMemory<Byte> buffer, CancellationToken cancellationToken = default)
+            => _inner.WriteAsync(buffer, cancellationToken);
+
+        public override Task WriteAsync(Byte[] buffer, Int32 offset, Int32 count, CancellationToken cancellationToken)
+            => _inner.WriteAsync(buffer, offset, count, cancellationToken);
+    }
+
+    private static async Task TestRetryStreamsSuccessResponse()
+    {
+        // 回归用例：早期实现把整个响应体收进 MemoryStream 再一次性吐出去，
+        // 结果 SSE / 大文件 / 分块推送全部变成"等后端写完才收到第一个字节"。
+        // 现在 200 响应必须直通——每写一块就应立刻出现在目标流里。
+        var sink = new MemoryStream();
+        var context = new DefaultHttpContext();
+        context.Features.Set<IHttpResponseBodyFeature>(new StreamResponseBodyFeature(sink));
+        context.Request.Method = "GET";
+        context.Response.StatusCode = 200;
+
+        var liveBytes = 0;
+        var middleware = new RetryMiddleware(async c =>
+        {
+            c.Response.ContentType = "application/json";
+            for (var i = 0; i < 3; i++)
+            {
+                await c.Response.Body.WriteAsync(new byte[8]);
+                await c.Response.Body.FlushAsync();
+                if (sink.Length > liveBytes) liveBytes = (int)sink.Length;
+            }
+        }, new RetryOptions { Enabled = true, MaxRetries = 1 });
+
+        await middleware.Invoke(context);
+
+        Check(liveBytes > 0, "200 响应必须边写边到达客户端，不能被整段缓冲（SSE/大文件流式能力）");
+        Equal(24L, sink.Length, "三块 8 字节应全部写出");
+    }
+
+    private static async Task TestRetryReplaysRetryableStatus()
+    {
+        // 可重试状态码（默认 502/504）在响应未发送前仍要能换节点重放——这是重试唯一有价值的场景。
+        var sink = new MemoryStream();
+        var context = new DefaultHttpContext();
+        context.Features.Set<IHttpResponseBodyFeature>(new StreamResponseBodyFeature(sink));
+        context.Request.Method = "GET";
+
+        var attempts = 0;
+        var middleware = new RetryMiddleware(async c =>
+        {
+            attempts++;
+            if (attempts == 1)
+            {
+                c.Response.StatusCode = StatusCodes.Status502BadGateway;
+                c.Response.ContentType = "text/plain";
+                await c.Response.Body.WriteAsync(Encoding.UTF8.GetBytes("bad gateway"));
+                return;
+            }
+
+            c.Response.StatusCode = StatusCodes.Status200OK;
+            c.Response.ContentType = "text/plain";
+            await c.Response.Body.WriteAsync(Encoding.UTF8.GetBytes("ok"));
+        }, new RetryOptions { Enabled = true, MaxRetries = 1, RetryableStatusCodes = new[] { 502, 504 } });
+
+        await middleware.Invoke(context);
+
+        Equal(2, attempts, "502 应触发一次重试");
+        Equal(200, context.Response.StatusCode, "重试后应是新节点的 200");
+        Equal("ok", Encoding.UTF8.GetString(sink.ToArray()), "客户端只应看到重试后的响应体，不能混入首次失败的 502 正文");
+    }
+
+    private static Task TestProxyLoggingDefaults()    {
+        var options = new ProxyLoggingOptions();
+        Check(!options.LogRequestBody, "请求体日志必须默认关闭（每请求一次全量拷贝 + 敏感数据落盘）");
+        Check(!options.LogResponseBody, "响应体日志必须默认关闭（会 MemoryStream 接管 Response.Body）");
+        Check(!options.LogRequestHeaders, "请求头日志必须默认关闭");
+        Equal(true, options.Enabled, "代理日志本身仍应默认开启（只记元数据）");
+        return Task.CompletedTask;
+    }
+
+    // ------------------------------------------------------------------ 小工具
     /// <summary>生成一张自签名证书（含私钥），用于证书解析测试，不写入系统证书存储。</summary>
     private static X509Certificate2 NewSelfSigned(String commonName, DateTimeOffset? notBefore = null, DateTimeOffset? notAfter = null)
     {

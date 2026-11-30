@@ -4,7 +4,6 @@ using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.HttpOverrides;
-using Microsoft.AspNetCore.ResponseCompression;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
@@ -77,12 +76,9 @@ public static class GatewayHostFactory
             });
         builder.Services.AddSingleton<ILoadBalancingPolicy, WeightedLoadBalancingPolicy>();
 
-        // (1.5) 响应压缩（等价 nginx gzip）：框架自带 ResponseCompression，非第三方 NuGet。
-        builder.Services.AddResponseCompression(options =>
-        {
-            options.EnableForHttps = true;
-            options.Providers.Add<GzipCompressionProvider>();
-        });
+        // (1.5) 响应压缩（等价 nginx gzip）：由 Core 自研的阈值压缩中间件完成，见 ConfigurePipeline。
+        //       框架自带的 AddResponseCompression 只认 MIME、不认体积，30 字节的 JSON 也会被包成 gzip，
+        //       反而变大变慢；这里改用带 gzip_min_length 语义的实现（纯 BCL，不引入第三方 NuGet）。
 
         // (2) 自研入口治理组件（限流/跨域/认证/缓存/熔断/重试/JWT/指标/管理端点），纯 BCL + NewLife.Core 实现。
         builder.Services.AddGateway(builder.Configuration);
@@ -165,7 +161,8 @@ public static class GatewayHostFactory
         app.UseGatewayAdmin();
 
         // (2.7) 响应压缩：置于日志/重试外层，保证响应被压缩而日志记录的是原始字节。
-        app.UseResponseCompression();
+        //       自带最小体积阈值（Gateway:Compression:MinimumBodyBytes），小响应不压、大响应才压。
+        app.UseGatewayCompression();
 
         // (3) 代理请求/响应详情日志（记录请求体/响应体）。
         app.UseMiddleware<ProxyLoggingMiddleware>();

@@ -33,6 +33,55 @@ public class GatewayOptions
     public GatewayTlsOptions Tls { get; set; } = new();
     /// <summary>停止时的连接排空窗口（kestrel 优雅停机 + 服务 StopWork 共用）。</summary>
     public ShutdownOptions Shutdown { get; set; } = new();
+    /// <summary>响应压缩（对应 nginx gzip / gzip_min_length / gzip_types）。</summary>
+    public CompressionOptions Compression { get; set; } = new();
+}
+
+/// <summary>
+/// 响应压缩配置（对应 nginx 的 gzip、gzip_min_length、gzip_types、gzip_comp_level）。
+/// 框架自带的 ResponseCompression 没有"最小体积"概念，因此由 ThresholdResponseCompressionMiddleware 自行实现。
+/// </summary>
+public class CompressionOptions
+{
+    /// <summary>是否启用响应压缩。默认开启（等价 nginx gzip on）。</summary>
+    public bool Enabled { get; set; } = true;
+
+    /// <summary>HTTPS 下是否也压缩（框架默认 false，这里默认 true，避免 http/https 行为不一致）。</summary>
+    public bool EnableForHttps { get; set; } = true;
+
+    /// <summary>
+    /// 最小压缩体积（字节），对应 nginx gzip_min_length，默认 1024。
+    /// 小于该值的响应直接透传——几百字节的 JSON 压缩后往往更大，还白付一次 gzip 初始化成本。
+    /// 设为 0 表示不设阈值（一律压缩，等价框架默认行为）。
+    /// </summary>
+    public int MinimumBodyBytes { get; set; } = 1024;
+
+    /// <summary>
+    /// 压缩级别：Fastest（默认）/ Optimal / NoCompression，net7+ 还可用 SmallestSize。
+    /// 网关属于吞吐型中间件，默认 Fastest：压缩率略低但 CPU 约为 Optimal 的一半。
+    /// </summary>
+    public string Level { get; set; } = "Fastest";
+
+    /// <summary>
+    /// 可压缩的 MIME 类型（按 media type 精确匹配，忽略大小写；带 charset 的部分会被剥离）。
+    /// 注意 text/event-stream（SSE）刻意不在默认列表中：它是增量推送的长连接，压缩会让首字节延迟变得不可控。
+    /// </summary>
+    public string[] MimeTypes { get; set; } = DefaultMimeTypes;
+
+    /// <summary>默认可压缩类型，对齐框架 ResponseCompressionDefaults 并略作补充。</summary>
+    public static readonly string[] DefaultMimeTypes =
+    {
+        // 文本
+        "text/plain", "text/css", "text/html", "text/xml", "text/json",
+        "text/javascript", "text/markdown", "text/csv",
+        // 结构化数据
+        "application/json", "application/xml", "application/ld+json",
+        "application/manifest+json", "application/problem+json",
+        // 脚本与前端资源
+        "application/javascript", "application/x-javascript", "application/xhtml+xml",
+        // 其它常见可压缩资源
+        "application/wasm", "image/svg+xml", "application/rtf"
+    };
 }
 
 /// <summary>
@@ -224,7 +273,11 @@ public class LocationRewriteOptions
     public LocationRewriteRule[] Rules { get; set; } = Array.Empty<LocationRewriteRule>();
 }
 
-/// <summary>代理请求/响应详情日志配置（对应 Gitee 的 ProxyLoggingMiddleware）。</summary>
+/// <summary>
+/// 代理请求/响应详情日志配置（对应 Gitee 的 ProxyLoggingMiddleware）。
+/// 默认只记录方法、URL、客户端 IP、状态码、耗时这些"零成本元数据"；
+/// 请求头/请求体/响应体三个高开销开关一律默认关闭。
+/// </summary>
 public class ProxyLoggingOptions
 {
     /// <summary>是否启用代理日志。</summary>
@@ -236,11 +289,20 @@ public class ProxyLoggingOptions
     /// <summary>是否记录请求头（默认关闭，避免日志过噪）。</summary>
     public bool LogRequestHeaders { get; set; }
 
-    /// <summary>是否记录请求体（默认开启）。</summary>
-    public bool LogRequestBody { get; set; } = true;
+    /// <summary>
+    /// 是否记录请求体（默认关闭）。
+    /// 开启后每个请求都要 EnableBuffering 并完整读一遍请求体（ArrayPool 复用，但仍是额外一次拷贝 + UTF-8 解码 + 日志落盘），
+    /// 高 QPS 下这是纯 CPU 与 I/O 开销；而且请求体常含口令/身份证/银行卡等敏感字段，默认落日志本身就是合规风险。
+    /// 排障时按需开启，建议配合 BodyLogRules 只对指定路径 + 状态码开启，而不是全局打开。
+    /// </summary>
+    public bool LogRequestBody { get; set; }
 
-    /// <summary>是否记录响应体（默认开启）。注意：会使用 MemoryStream 接管 Response.Body，大响应会占用内存，生产可按需关闭。</summary>
-    public bool LogResponseBody { get; set; } = true;
+    /// <summary>
+    /// 是否记录响应体（默认关闭）。
+    /// 注意：开启后用 MemoryStream 接管 Response.Body，等于给每个响应加一层全量内存缓冲
+    /// （大响应同时压内存与首字节延迟），故与 LogRequestBody 一样默认关闭。
+    /// </summary>
+    public bool LogResponseBody { get; set; }
 
     /// <summary>忽略规则：命中这些状态码的请求不写日志（减少噪声，例如填入 304 可忽略缓存命中）。</summary>
     public int[] IgnoreStatusCodes { get; set; } = Array.Empty<int>();

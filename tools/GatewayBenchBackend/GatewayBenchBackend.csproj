@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <!-- 压测后端只跑在开发/压测机，锁定当前 LTS；零 NuGet（只用框架引用）。 -->
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <IsPackable>false</IsPackable>
+    <RootNamespace>DotNet.Yarp.Reverse.Proxy.Gateway.Bench</RootNamespace>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- 框架引用不是 NuGet 包，不破坏"整个解决方案只允许两个 NuGet"的约束。 -->
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+  </ItemGroup>
+
+</Project>

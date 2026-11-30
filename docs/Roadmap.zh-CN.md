@@ -91,7 +91,18 @@ S3 视压测环境而定。
 
 ---
 
-## 2. 待评估（有想法，未定）
+## 2. 性能基线（P0/P1 已完成 2026-12-01）
+
+详见 [性能基线与 P0 优化](Performance-Baseline.zh-CN.md)。
+
+| 阶段 | 内容 | 结果 |
+| --- | --- | --- |
+| **P0 默认值纠偏** | ①`ProxyLogging.LogRequestBody/LogResponseBody` 默认改为 `false` ②新增 `Gateway:Compression`（`MinimumBodyBytes` 等），用自研 `ThresholdResponseCompressionMiddleware` 替换框架压缩 | 体日志关闭 **+10% RPS**；压缩阈值省 3% 无用线缆字节 |
+| **P1 压测基线** | 新增 `tools/GatewayBenchBackend` + `tools/GatewayBench`（零 NuGet）+ `scripts/benchmark.ps1`，三场景（小 JSON / 1MB 文件 / SSE）× 直连与经网关对比 | 基线表已落档；网关固定成本 ≈ **1 ms P99** |
+| **P1 副产品（严重）** | 压测发现 `RetryMiddleware` 对**所有 GET 整段缓冲响应体**，导致 SSE 首包 = 整条流时长（1,526 ms） | 改为"仅可重试状态码 + ≤64KB 前缀"缓冲：小 JSON **+24%**、1MB 文件 **+130%**、SSE 首包 **1.49 ms** |
+| **P2 待启动** | 每请求分配热点（ProxyLogging 字符串、RateLimit IP key、Metrics 字典、安全头） | 方法已定：一次只关一个模块，跑同一组场景对比 |
+
+## 3. 待评估（有想法，未定）
 
 | 项 | 价值 | 前置条件 |
 | --- | --- | --- |
@@ -100,7 +111,7 @@ S3 视压测环境而定。
 | 只读 Dashboard 状态页 | 把 `/admin/status` + `/metrics` 变成人看得懂的页面 | 与 Agent 面板职责重叠，先想清楚"给谁看" |
 | gRPC / WebSocket 专项验证 | 现在只是"透传应该没问题"，没有用例证明 | 需要后端 stub + 客户端压测脚本 |
 
-## 3. 已完成（归档，便于回溯）
+## 4. 已完成（归档，便于回溯）
 
 | 项 | 完成时间 | 说明 |
 | --- | --- | --- |
@@ -111,7 +122,8 @@ S3 视压测环境而定。
 | nginx 转换器增强（第一梯队） | 2026-11-23 | include/map/rewrite/多 server + `--diff-config` |
 | 架构图（PNG + Mermaid 折叠） | 2026-11-23 | 不依赖 Mermaid 渲染器的静态图 |
 | Windows 服务部署技术评估 | 2026-11-23 | 见本文第 1 节 |
+| 性能基线 + P0 优化 | 2026-12-01 | 见本文第 2 节与[性能基线](Performance-Baseline.zh-CN.md)；同时修掉重试中间件全局缓冲导致 SSE 不流式的缺陷 |
 
 ---
 
-> 配套文档：[Windows 服务部署技术评估](Windows-Service-NewLifeAgent-Assessment.zh-CN.md) · [系统架构](Architecture.zh-CN.md) · [IIS 安装部署指南](IIS-Deployment.zh-CN.md)
+> 配套文档：[性能基线与 P0 优化](Performance-Baseline.zh-CN.md) · [Windows 服务部署技术评估](Windows-Service-NewLifeAgent-Assessment.zh-CN.md) · [系统架构](Architecture.zh-CN.md) · [IIS 安装部署指南](IIS-Deployment.zh-CN.md)

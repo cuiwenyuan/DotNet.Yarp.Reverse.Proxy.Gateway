@@ -1,0 +1,345 @@
+using System.Diagnostics;
+using System.Globalization;
+using System.Net;
+using System.Net.Http;
+using System.Text;
+using System.Text.Json;
+
+// ---------------------------------------------------------------------------
+// 网关压测客户端（零 NuGet，纯 BCL）。
+//
+// 为什么不用 wrk / bombardier：Windows Server 上没有现成的包管理器路径，
+// 而且压测要能和 CI/脚本串起来、要能区分"直连"与"经网关"两组数据算开销。
+// 这个工具只做三件事：发压力、收延迟分布、把结果打成可对比的一行。
+//
+// 三个场景（与 tools/GatewayBenchBackend 的三个端点一一对应）：
+//   json —— 小 JSON API：看每秒请求数与 P99 延迟，最贴近业务网关的真实负载
+//   file —— 大响应下载：看聚合带宽（MB/s），压缩开关在这里体现最明显
+//   sse  —— 长连接事件流：看首包延迟（TTFF）与事件吞吐
+//
+// 用法：
+//   dotnet run --project tools/GatewayBench -c Release -- \
+//     --url http://127.0.0.1:8080/api/echo --mode json --concurrency 32 --duration 15 --label gateway
+// ---------------------------------------------------------------------------
+
+var options = BenchOptions.Parse(args);
+if (options is null) return 1;
+
+using var handler = new SocketsHttpHandler
+{
+    MaxConnectionsPerServer = options.Concurrency,
+    // 压测要的是 keep-alive 复用下的稳态吞吐，不能让连接池定期回收把结果搅乱。
+    PooledConnectionLifetime = Timeout.InfiniteTimeSpan,
+    PooledConnectionIdleTimeout = Timeout.InfiniteTimeSpan,
+    // 关掉自动解压：否则 HttpClient 会替我们把 gzip 解开，带宽一栏全变成"解压后的体积"。
+    AutomaticDecompression = DecompressionMethods.None,
+    AllowAutoRedirect = false,
+    UseProxy = false
+};
+using var client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(60) };
+
+// 预热：JIT、TLS、连接建立、首个请求的路径缓存都会污染前几百毫秒的数据。
+if (options.WarmupSeconds > 0)
+{
+    Console.WriteLine($"预热 {options.WarmupSeconds:0.#}s ...");
+    await RunAsync(client, options, options.WarmupSeconds, collect: false, quiet: true);
+}
+
+Console.WriteLine($"开始压测 {options.Mode}/{options.Label} -> {options.Url}（并发 {options.Concurrency}，时长 {options.DurationSeconds:0.#}s）");
+var result = await RunAsync(client, options, options.DurationSeconds, collect: true, quiet: false);
+
+result.Print(options);
+if (!string.IsNullOrEmpty(options.OutPath))
+{
+    await File.WriteAllTextAsync(options.OutPath, result.ToJson(options));
+    Console.WriteLine($"结果已写入 {options.OutPath}");
+}
+return 0;
+
+// ---------------------------------------------------------------------------
+
+static async Task<BenchResult> RunAsync(HttpClient client, BenchOptions options, Double seconds, Boolean collect, Boolean quiet)
+{
+    var stopAt = Stopwatch.GetTimestamp() + (Int64)(seconds * Stopwatch.Frequency);
+    var wall = Stopwatch.StartNew();
+
+    var workers = new Task<WorkerResult>[options.Concurrency];
+    for (var i = 0; i < workers.Length; i++)
+    {
+        workers[i] = options.Mode == "sse"
+            ? RunSseWorkerAsync(client, options, stopAt, collect)
+            : RunRequestWorkerAsync(client, options, stopAt, collect);
+    }
+    var results = await Task.WhenAll(workers);
+    wall.Stop();
+
+    return BenchResult.Aggregate(results, wall.Elapsed.TotalSeconds, options.Mode);
+}
+
+/// <summary>闭环保压：每个 worker 串行发请求（一条连接上 keep-alive 复用），直到时间到。</summary>
+static async Task<WorkerResult> RunRequestWorkerAsync(HttpClient client, BenchOptions options, Int64 stopAt, Boolean collect)
+{
+    var result = new WorkerResult(collect);
+    var buffer = new Byte[64 * 1024];
+
+    while (Stopwatch.GetTimestamp() < stopAt)
+    {
+        var started = Stopwatch.GetTimestamp();
+        try
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Get, options.Url);
+            if (options.AcceptGzip) request.Headers.TryAddWithoutValidation("Accept-Encoding", "gzip");
+
+            using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead);
+            if ((Int32)response.StatusCode >= 400) result.Errors++;
+
+            // 必须把响应体读完，否则连接无法归还连接池并复用——那样测的就不是 keep-alive 吞吐了。
+            await using var stream = await response.Content.ReadAsStreamAsync();
+            Int32 read;
+            while ((read = await stream.ReadAsync(buffer)) > 0) result.Bytes += read;
+            result.Requests++;
+        }
+        catch (Exception)
+        {
+            result.Errors++;
+            result.Requests++;
+        }
+
+        if (collect) result.Latencies.Add(Stopwatch.GetElapsedTime(started).TotalMilliseconds);
+    }
+    return result;
+}
+
+/// <summary>SSE 长连接：每条连接读完整事件流后重连，记录首包延迟与事件数。</summary>
+static async Task<WorkerResult> RunSseWorkerAsync(HttpClient client, BenchOptions options, Int64 stopAt, Boolean collect)
+{
+    var result = new WorkerResult(collect);
+
+    while (Stopwatch.GetTimestamp() < stopAt)
+    {
+        var started = Stopwatch.GetTimestamp();
+        try
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Get, options.Url);
+            using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead);
+            if ((Int32)response.StatusCode >= 400)
+            {
+                result.Errors++;
+                continue;
+            }
+
+            await using var stream = await response.Content.ReadAsStreamAsync();
+            using var reader = new StreamReader(stream, Encoding.UTF8);
+
+            var firstByte = true;
+            while (true)
+            {
+                var line = await reader.ReadLineAsync();
+                if (line is null) break;
+
+                if (firstByte && line.Length > 0)
+                {
+                    firstByte = false;
+                    if (collect) result.TimeToFirstByte.Add(Stopwatch.GetElapsedTime(started).TotalMilliseconds);
+                }
+
+                // 一行 "data:" 记一个事件；其余（空行、event:/id:）不算。
+                if (line.StartsWith("data:", StringComparison.Ordinal)) result.Events++;
+            }
+
+            result.Requests++;
+            if (collect) result.Latencies.Add(Stopwatch.GetElapsedTime(started).TotalMilliseconds);
+        }
+        catch (Exception)
+        {
+            result.Errors++;
+            result.Requests++;
+        }
+    }
+    return result;
+}
+
+// ---------------------------------------------------------------------------
+
+internal sealed class BenchOptions
+{
+    public String Url { get; private set; } = "http://127.0.0.1:8080/api/echo";
+    public String Mode { get; private set; } = "json";
+    public Int32 Concurrency { get; private set; } = 32;
+    public Double DurationSeconds { get; private set; } = 15;
+    public Double WarmupSeconds { get; private set; } = 2;
+    public String Label { get; private set; } = "run";
+    public String? OutPath { get; private set; }
+    /// <summary>手动带上 Accept-Encoding: gzip，用于对比压缩开关带来的带宽差异。</summary>
+    public Boolean AcceptGzip { get; private set; }
+
+    public static BenchOptions? Parse(String[] args)
+    {
+        var options = new BenchOptions();
+        for (var i = 0; i < args.Length; i++)
+        {
+            var value = i + 1 < args.Length ? args[i + 1] : null;
+            switch (args[i])
+            {
+                case "--url" when value is not null: options.Url = value; i++; break;
+                case "--mode" when value is not null: options.Mode = value.ToLowerInvariant(); i++; break;
+                case "--concurrency" when value is not null: options.Concurrency = Math.Max(1, Int32.Parse(value)); i++; break;
+                case "--duration" when value is not null: options.DurationSeconds = Double.Parse(value, CultureInfo.InvariantCulture); i++; break;
+                case "--warmup" when value is not null: options.WarmupSeconds = Double.Parse(value, CultureInfo.InvariantCulture); i++; break;
+                case "--label" when value is not null: options.Label = value; i++; break;
+                case "--out" when value is not null: options.OutPath = value; i++; break;
+                case "--gzip": options.AcceptGzip = true; break;
+                case "-h":
+                case "--help":
+                    PrintHelp();
+                    return null;
+                default:
+                    Console.Error.WriteLine($"未知参数：{args[i]}（--help 查看用法）");
+                    return null;
+            }
+        }
+
+        if (options.Mode is not ("json" or "file" or "sse"))
+        {
+            Console.Error.WriteLine($"--mode 只能是 json / file / sse，收到：{options.Mode}");
+            return null;
+        }
+        return options;
+    }
+
+    private static void PrintHelp() => Console.WriteLine(
+        """
+        用法：GatewayBench --url <地址> [选项]
+
+          --url <地址>        目标 URL，必填。例：http://127.0.0.1:8080/api/echo
+          --mode <模式>       json | file | sse（默认 json）
+          --concurrency <n>   并发连接数，默认 32
+          --duration <秒>     压测时长，默认 15
+          --warmup <秒>       预热时长，默认 2
+          --label <名称>      结果标签，默认 run（用于对比"直连 vs 经网关"）
+          --gzip              请求时带上 Accept-Encoding: gzip（测压缩后的线缆带宽）
+          --out <路径>        把结果以 JSON 写到文件，便于脚本汇总
+        """);
+}
+
+internal sealed class WorkerResult
+{
+    public Int64 Requests;
+    public Int64 Errors;
+    public Int64 Bytes;
+    public Int64 Events;
+    public List<Double> Latencies { get; }
+    public List<Double> TimeToFirstByte { get; }
+
+    public WorkerResult(Boolean collect)
+    {
+        Latencies = collect ? new List<Double>(8192) : new List<Double>(0);
+        TimeToFirstByte = collect ? new List<Double>(1024) : new List<Double>(0);
+    }
+}
+
+internal sealed class BenchResult
+{
+    public Double Seconds;
+    public Int64 Requests;
+    public Int64 Errors;
+    public Int64 Bytes;
+    public Int64 Events;
+    public Double Mean;
+    public Double P50, P90, P95, P99, Max;
+    public Double TtfbP50, TtfbP95;
+    public String Mode = "json";
+
+    public Double Rps => Seconds > 0 ? Requests / Seconds : 0;
+    public Double Mbps => Seconds > 0 ? Bytes / Seconds / 1024 / 1024 : 0;
+    public Double EventRate => Seconds > 0 ? Events / Seconds : 0;
+    public Double ErrorRate => Requests > 0 ? (Double)Errors / Requests * 100 : 0;
+
+    public static BenchResult Aggregate(WorkerResult[] workers, Double seconds, String mode)
+    {
+        var result = new BenchResult { Seconds = seconds, Mode = mode };
+
+        var latencies = new List<Double>();
+        var ttfb = new List<Double>();
+        foreach (var worker in workers)
+        {
+            result.Requests += worker.Requests;
+            result.Errors += worker.Errors;
+            result.Bytes += worker.Bytes;
+            result.Events += worker.Events;
+            if (worker.Latencies.Count > 0) latencies.AddRange(worker.Latencies);
+            if (worker.TimeToFirstByte.Count > 0) ttfb.AddRange(worker.TimeToFirstByte);
+        }
+
+        if (latencies.Count > 0)
+        {
+            latencies.Sort();
+            result.Mean = latencies.Average();
+            result.P50 = Percentile(latencies, 50);
+            result.P90 = Percentile(latencies, 90);
+            result.P95 = Percentile(latencies, 95);
+            result.P99 = Percentile(latencies, 99);
+            result.Max = latencies[^1];
+        }
+
+        if (ttfb.Count > 0)
+        {
+            ttfb.Sort();
+            result.TtfbP50 = Percentile(ttfb, 50);
+            result.TtfbP95 = Percentile(ttfb, 95);
+        }
+
+        return result;
+    }
+
+    private static Double Percentile(List<Double> sorted, Double percentile)
+    {
+        if (sorted.Count == 0) return 0;
+        var rank = percentile / 100.0 * (sorted.Count - 1);
+        var low = (Int32)Math.Floor(rank);
+        var high = (Int32)Math.Ceiling(rank);
+        return sorted[low] + (sorted[high] - sorted[low]) * (rank - low);
+    }
+
+    public void Print(BenchOptions options)
+    {
+        Console.WriteLine();
+        Console.WriteLine($"[{options.Label}] mode={options.Mode} concurrency={options.Concurrency} duration={Seconds:0.#}s"
+                          + (options.AcceptGzip ? " accept-gzip" : ""));
+        Console.WriteLine($"  请求数   : {Requests}（失败 {Errors}，{ErrorRate:0.00}%）");
+        Console.WriteLine($"  吞吐     : {Rps:0.0} req/s");
+        if (Bytes > 0) Console.WriteLine($"  线缆带宽 : {Mbps:0.00} MB/s（{Bytes / 1024.0 / 1024.0:0.0} MB）");
+        if (Events > 0) Console.WriteLine($"  事件吞吐 : {EventRate:0.0} events/s（共 {Events}）");
+        Console.WriteLine($"  延迟(ms) : avg {Mean:0.00}  p50 {P50:0.00}  p90 {P90:0.00}  p95 {P95:0.00}  p99 {P99:0.00}  max {Max:0.00}");
+        if (TtfbP50 > 0 || TtfbP95 > 0)
+            Console.WriteLine($"  首包(ms) : p50 {TtfbP50:0.00}  p95 {TtfbP95:0.00}");
+        Console.WriteLine();
+    }
+
+    public String ToJson(BenchOptions options) => JsonSerializer.Serialize(new
+    {
+        label = options.Label,
+        mode = options.Mode,
+        url = options.Url,
+        concurrency = options.Concurrency,
+        durationSeconds = Math.Round(Seconds, 3),
+        acceptGzip = options.AcceptGzip,
+        requests = Requests,
+        errors = Errors,
+        errorRatePercent = Math.Round(ErrorRate, 4),
+        rps = Math.Round(Rps, 2),
+        mbPerSecond = Math.Round(Mbps, 3),
+        events = Events,
+        eventsPerSecond = Math.Round(EventRate, 2),
+        latencyMs = new
+        {
+            mean = Math.Round(Mean, 3),
+            p50 = Math.Round(P50, 3),
+            p90 = Math.Round(P90, 3),
+            p95 = Math.Round(P95, 3),
+            p99 = Math.Round(P99, 3),
+            max = Math.Round(Max, 3)
+        },
+        ttfbMs = new { p50 = Math.Round(TtfbP50, 3), p95 = Math.Round(TtfbP95, 3) }
+    }, new JsonSerializerOptions { WriteIndented = true });
+}

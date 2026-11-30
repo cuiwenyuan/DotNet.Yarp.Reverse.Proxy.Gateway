@@ -95,7 +95,18 @@ From PoC measurements; see [assessment section 7](Windows-Service-NewLifeAgent-A
 
 ---
 
-## 2. Under evaluation
+## 2. Performance baseline (P0/P1 done 2026-12-01)
+
+See [Performance Baseline and P0 Optimizations](Performance-Baseline.en.md).
+
+| Phase | Content | Result |
+| --- | --- | --- |
+| **P0 default fixes** | (1) `ProxyLogging.LogRequestBody/LogResponseBody` now default to `false`; (2) new `Gateway:Compression` (`MinimumBodyBytes`, etc.) backed by `ThresholdResponseCompressionMiddleware` replacing framework compression | body logging off: **+10% RPS**; compression threshold saves 3% useless wire bytes |
+| **P1 baseline** | New `tools/GatewayBenchBackend` + `tools/GatewayBench` (zero NuGet) + `scripts/benchmark.ps1`; three scenarios (small JSON / 1 MB file / SSE) × direct vs through gateway | Baseline table captured; gateway fixed cost ≈ **1 ms P99** |
+| **P1 by-product (severe)** | Benchmarking revealed `RetryMiddleware` buffered the **entire response body for every GET**, making SSE TTFB equal to the whole stream (1,526 ms) | Changed to "retryable status codes only + ≤64 KB prefix": small JSON **+24%**, 1 MB file **+130%**, SSE TTFB **1.49 ms** |
+| **P2 next** | Per-request allocation hotspots (ProxyLogging strings, rate-limit IP key, metrics dictionary, security headers) | Method fixed: disable one module at a time, rerun the same scenarios |
+
+## 3. Under evaluation
 
 | Item | Value | Prerequisite |
 | --- | --- | --- |
@@ -104,7 +115,7 @@ From PoC measurements; see [assessment section 7](Windows-Service-NewLifeAgent-A
 | Read-only dashboard page | Make `/admin/status` + `/metrics` human-readable | Overlaps with the Agent panel; decide "for whom" first |
 | Dedicated gRPC / WebSocket validation | Today it is "should pass through", with no test proving it | Needs a backend stub and a client load script |
 
-## 3. Done (archive for traceability)
+## 4. Done (archive for traceability)
 
 | Item | Date | Note |
 | --- | --- | --- |
@@ -115,7 +126,8 @@ From PoC measurements; see [assessment section 7](Windows-Service-NewLifeAgent-A
 | nginx converter, tier 1 | 2026-11-23 | include/map/rewrite/multi-server + `--diff-config` |
 | Architecture diagrams (PNG + collapsed Mermaid) | 2026-11-23 | Static images that do not depend on a Mermaid renderer |
 | Windows Service assessment | 2026-11-23 | See section 1 above |
+| Performance baseline + P0 | 2026-12-01 | See section 2 and [Performance Baseline](Performance-Baseline.en.md); also fixed the retry middleware's global buffering that broke SSE streaming |
 
 ---
 
-> See also: [Windows Service Deployment Assessment](Windows-Service-NewLifeAgent-Assessment.en.md) · [System Architecture](Architecture.en.md) · [IIS Deployment Guide](IIS-Deployment.en.md)
+> See also: [Performance Baseline and P0](Performance-Baseline.en.md) · [Windows Service Deployment Assessment](Windows-Service-NewLifeAgent-Assessment.en.md) · [System Architecture](Architecture.en.md) · [IIS Deployment Guide](IIS-Deployment.en.md)
