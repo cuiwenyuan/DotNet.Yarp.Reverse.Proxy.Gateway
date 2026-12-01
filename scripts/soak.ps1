@@ -244,8 +244,9 @@ try {
         }
     }
     $lines.Add("")
-    $lines.Add("判读：`gwWSMB` 斜率在 ±20 MB/小时以内视为稳态；`gwHandles` 持续单向增长说明有句柄泄漏；")
-    $lines.Add("`buckets` 不应超过 MaxIpBuckets，且换 IP 段后应明显下降。")
+    $lines.Add('判读：`gwWSMB` 斜率在 ±20 MB/小时以内视为稳态；`gwHandles` 持续单向增长说明有句柄泄漏；')
+    $lines.Add('`gwPrivMB` 要看逐小时分段斜率是否单调——GC 保留堆会漂移，单看端到端增量会误判；')
+    $lines.Add('`buckets` 上限是近似的（峰值可比 MaxIpBuckets 多出并发数个），回收要看 `evicted` 是否增长，不是桶数下降。')
 
     $report = Join-Path $OutDir "out/soak-summary.md"
     $lines | Set-Content $report -Encoding utf8

@@ -281,7 +281,7 @@ What works: **alternate base/opt inside the same session** ([`scripts/ab-benchma
 
 ---
 
-## 5. Soak test: 40 minutes measured
+## 5. Soak test: 40 minutes and 4 hours measured
 
 Sprint benchmarks measure throughput; only long runs expose leaks. Every scenario above is a 15 s sprint, while the gateway holds several reservoirs — per-IP rate-limit buckets, circuit buckets, the response cache, log sharding — that only show up over time.
 
@@ -317,14 +317,38 @@ Two reading pitfalls, both discovered here:
 1. **Bucket count alone cannot prove eviction.** Once the map is full, a new IP triggers eviction and immediately takes the freed slot, so the count sits at 10000 — which looks like "no reclamation", while in reality it is "delete one, insert one". A monotonic counter `gateway_ratelimit_buckets_evicted_total` was added for this; only when it grows is eviction real (it grew by 10000 in phase 2).
 2. **`MaxIpBuckets` is an approximate cap**: the implementation checks the count and then inserts, so under concurrency it can overshoot by a few (10002 was observed once). Expected, not a bug.
 
-### 5.3 Not covered here
+### 5.3 Four-hour rerun (night of 2026-12-01)
 
-- **Duration**: 40 minutes. A genuine slow leak (a few bytes per request) needs 4–8 h to show, so this is "no observable leak within 40 minutes", not "leak-free forever".
+Forty minutes only rules out obvious leaks. This run took `-DurationMinutes 240` to completion: two 120-minute phases, sampled every 5 minutes — 49 points and roughly **195 million requests**, with zero failures in both phases.
+
+| Metric | Steady first → last | Linear slope | Verdict |
+| --- | --- | --- | --- |
+| Working set | 112.91 → 119.36 MB | +1.68 MB/h | Oscillates within 109.3–126.6 MB, far below the ±20 MB/h bar |
+| Private bytes | 62.72 → 77.49 MB | +3.85 MB/h | Hourly slopes +6.01 → +4.20 → **−2.56** → +2.05 MB/h: up and down, so GC heap drift rather than a monotonic leak |
+| Handles | 2968 → 2994 | +6.77/h | 2929–3114 throughout, plateau after hour 1 |
+| Threads | 93 → 88 | −1.3/h | Normal thread-pool scaling |
+| Throughput | 12,769 → 14,317 req/s | — | Phase 2 is 12% higher, inside the established ±13% single-run noise — **not** claimed as an improvement |
+| Buckets | peak 10,002 (cap 10,000) | — | Approximate cap, overshoot on the order of concurrency; expected |
+| Idle eviction | 10,001 buckets in phase 2 | — | Counter rises monotonically (zero regressions across 49 samples) |
+| Cache | 31.3M hits / 2.17M stores (93.5% hit rate) | — | 2,000-entry LRU continuously evicting |
+| Log directory | 0 MB | — | At Warn, four hours barely write anything; the 2 GB cap was never stressed |
+
+**Reading pitfalls**:
+
+1. **Private bytes +3.85 MB/h is not a leak.** Hourly segment slopes alternate sign and the 14.77 MB end-to-end gain comes with only 6.45 MB more working set. A true per-request leak would be monotonic over 195 million requests. GC retained heap drifting with allocation patterns is expected — **judging by the end-to-end delta alone misleads**.
+2. **Eviction is only visible in the cumulative counter.** Bucket count sits at 10,000–10,002 the whole time, showing nothing; `gateway_ratelimit_buckets_evicted_total` climbing to 10,001 is what proves old buckets were deleted after the IP switch.
+3. The 12% phase-2 throughput gap is within known single-run noise, not an optimization.
+
+**Conclusion**: no memory, handle or thread leak over four hours / 195 million requests, buckets strictly bounded with working eviction, and no throughput decay. Still uncovered: eight-hour scale, the SCM service shape, and `Metrics.IncludePathLabels=true`.
+
+### 5.4 Not covered here
+
+- **Duration**: 40 minutes (5.2) plus 4 hours (5.3). Eight hours is still uncovered; the claim is "no observable leak within four hours", not "leak-free forever".
 - **TLS / HTTP/2**: this run was plain-text h1; encryption and multiplexing are measured separately in section 6.
 - **`Metrics.IncludePathLabels=true`**: the path-label map is another unbounded-by-design accumulator; it is off by default and was not exercised.
 - **Service shape**: console run, not an SCM service account.
 
-To extend, raise `-DurationMinutes` to 240; the script needs no changes.
+To extend to eight hours, raise `-DurationMinutes` to 480; the script needs no changes.
 
 ---
 
@@ -547,9 +571,11 @@ entirely as high throughput**; only the "must carry grpc-status" assertion caugh
   gain, but it removes the false-rate-limiting hazard from clock steps.
 - These numbers are the regression baseline for any future performance work — and any such work **must use an
   interleaved A/B; single-run results are not accepted**.
-- The 40-minute soak **found no leak**: working set stayed at 110–119 MB with no trend, handles oscillated
-  between 2948 and 3055, rate-limit buckets stayed strictly bounded and the phase-2 IP switch evicted 10000
-  stale buckets, and throughput held its plateau. Still missing: 4–8 h runs.
+- Soaks of **40 minutes and four hours** both **found no leak**: working set 110–127 MB with no trend,
+  handles 2929–3114, rate-limit buckets strictly bounded with 10001 stale buckets evicted after the phase-2
+  IP switch, and no throughput decay. The four-hour run served 195 million requests with zero failures;
+  private-bytes hourly slopes alternate sign (GC heap drift, not a leak). **Eight-hour scale and the SCM
+  service shape remain uncovered.**
 - **TLS costs only 12.3%** (37.4k → 32.8k) with CPU essentially unchanged, and HTTP/2 wins it back to
   98.5%; single-connection multiplexing carries 32 concurrent streams, so connection count is no longer
   a throughput precondition. Handshake rate, not encryption, is what deserves attention.
