@@ -503,6 +503,8 @@ Example:
 | Gateway logs (category `Gateway`) | `LogLevel` in `Config/Core.config` | Native NewLife setting; **`Logging:LogLevel` in `appsettings.json` does not override it** |
 | Framework / YARP logs | `Logging:LogLevel` in `appsettings.json` | Same as any ASP.NET Core app |
 
+The two are independent, verified by cross-testing: `Core.config=Info` with `Default=Warning` in `appsettings` still writes gateway Info logs; conversely `Core.config=Warn` with `Default=Information` silences gateway logs entirely. **To change the gateway level, edit `Core.config` only — `appsettings` has no effect.**
+
 Files land in `LogPath` from `Config/Core.config` (default `<app dir>/Log/`), sharded per day, split at 10 MB, keeping the newest 200 (≈2 GB cap); `Logging:File:Enabled=false` drops the file provider and leaves the console only. In small-packet/high-rate workloads this is one line per request and grows fast — for long-running deployments set **`LogLevel` in `Config/Core.config` to `Warn`** (ProxyLogging then becomes free; ~20% throughput difference in benchmarks), and use `Gateway:NginxAccessLog` (which has a `RetainedFiles` cap) when you need access logs.
 
 #### Governance metrics (`/metrics`)

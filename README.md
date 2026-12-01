@@ -485,6 +485,8 @@ DotNet.Yarp.Reverse.Proxy.Gateway/   # 仓库根（本地工作目录名可能�
 | 网关自有日志（category `Gateway`） | `Config/Core.config` 的 `LogLevel` | NewLife 原生配置，**`appsettings.json` 的 `Logging:LogLevel` 不会覆盖它** |
 | 框架 / YARP 日志 | `appsettings.json` 的 `Logging:LogLevel` | 与普通 ASP.NET Core 应用一致 |
 
+两者互不干扰，已交叉验证：`Core.config=Info` + `appsettings` 的 `Default=Warning`，网关 Info 日志照常落盘；反之 `Core.config=Warn` + `Default=Information`，网关日志完全静默。**要调网关的日志级别，只改 `Core.config`，改 `appsettings` 无效**。
+
 落盘位置由 `Config/Core.config` 的 `LogPath` 决定（默认 `<程序目录>/Log/`），按天分片、10MB 切分、默认保留 200 份（≈2GB 封顶）；`Logging:File:Enabled=false` 可关掉文件输出（只留控制台）。小包高频场景下每请求一行，量会很大——长期运行建议把 **`Config/Core.config` 的 `LogLevel` 改成 `Warn`**（此时 ProxyLogging 自动零成本，压测差距约 20%），需要访问日志则用带 `RetainedFiles` 上限的 `Gateway:NginxAccessLog`。
 
 #### 治理指标（`/metrics`）
