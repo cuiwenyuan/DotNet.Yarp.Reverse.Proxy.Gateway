@@ -210,7 +210,7 @@ public override void StopWork(String reason)
 | 5 | 关闭 Agent Web 面板（`EnableWebPanel=false`）或强制改口令 + 保持回环绑定 | `Config/Agent.config` | 低 | **高**（见 7.3） | 0.5h |
 | 6 | Kestrel 端点与 TLS 配置（`Kestrel:Endpoints`，支持证书存储免口令） | `appsettings.json` + 文档 | 中 | 中 | 4h |
 | 7 | 优雅停机：可配置排空窗口 + `ShutdownTimeout` 对齐 | `GatewayService.cs` + `GatewayOptions` | 中 | 中 | 3h |
-| 8 | 服务账户与目录 ACL（`NetworkService` + 配置/日志/证书权限） | 部署脚本 | 中 | 中 | 3h |
+| 8 | 服务账户与目录 ACL（`NetworkService` + 配置/日志/证书权限） | 部署文档手工步骤（原计划"部署脚本"，2026-12-01 改为文档化） | 中 | 中 | 3h → 实际仅文档 |
 | 9 | 发布产物与安装脚本（`publish` → `-i` → `-start` → 冒烟） | `scripts/` + CI | 低 | 低 | 3h |
 | 10 | 文档：`docs/Windows-Service-Deployment.zh-CN.md` + `.en.md`，与 IIS 文档并列 | `docs/` + README | 低 | 低 | 4h |
 | 11 | 回归：确认 IIS 部署方式**未被破坏**（双宿主并存） | 测试 + 冒烟 | 中 | 中 | 3h |
@@ -382,7 +382,7 @@ Agent 的命令工厂用反射扫描并分发命令。现有 `-t`（`--test-conf
 | 2 | 服务模式 ContentRoot 错误导致全 404 | 高 | 显式 `ContentRootPath=AppContext.BaseDirectory`（7.1）+ 启动自检日志打印生效配置路径 |
 | 3 | 无参数进菜单，破坏既有运维脚本 | 高 | 入口三分流（7.2）+ 回归测试覆盖「无参数 → 监听」 |
 | 4 | 默认面板 `admin/admin` + 5580 暴露 | 高 | 默认关闭面板（7.3）；开启时强制口令 + 回环 |
-| 5 | 默认 `LocalSystem` 权限过高 | 高 | 安装时指定低权限账户；ACL 脚本随发布（5.1 #8） |
+| 5 | 默认 `LocalSystem` 权限过高 | 高 | 安装时指定低权限账户；四个授权位置作为**手工步骤**写入部署文档第 7 节（2026-12-01 决策：不随包提供脚本，因 Agent 的 `-install` 要求提升权限的交互式上下文） |
 | 6 | 与 IIS 抢 80 端口 | 中 | 部署前拓扑决策（4.2 ②）；安装脚本检测 80 占用并明确报错 |
 | 7 | TLS 证书续期后不生效 | 中 | 优先用证书存储（`Subject`+`Store`）而非 pfx；文档写明重启策略 |
 | 8 | 停机硬断长连接 | 中 | 可配置排空窗口（5.1 #7），默认 30s |

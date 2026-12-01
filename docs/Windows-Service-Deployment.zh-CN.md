@@ -8,8 +8,9 @@
 >
 > 适用版本：`net6.0` / `net8.0` / `net10.0`（下文以 `net10.0` 为例）。
 >
-> **实施状态**：S1（宿主可用）已完成并通过冒烟；S2 的 **TLS 端点（证书存储优先 + pfx 兜底 + SNI）**
-> 与 **可配置排空窗口** 已实施并通过端到端验证；服务账户 ACL 脚本与压测待实施，相关章节已标注「待 S2」。
+> **实施状态**：S1（宿主可用）已完成并通过冒烟；S2 **已结项**——**TLS 端点（证书存储优先 + pfx 兜底 + SNI）**
+> 与 **可配置排空窗口** 已实施并通过端到端验证；服务账户与目录 ACL 改为**手工步骤**（见第 7 节，不随包提供脚本），
+> 理由见该节说明；压测与真机全流程验收归入 S3。
 
 
 
@@ -265,22 +266,43 @@ Invoke-RestMethod -Method Post http://localhost:5000/admin/reload
 
 ---
 
-## 7. 服务账户（待 S2 提供脚本）
+## 7. 服务账户（手工执行，不提供脚本）
 
 Agent 默认以 **`LocalSystem`** 安装。对公网网关权限过高，**生产必须改**：
 
 ```powershell
-# 改成内置低权限账户（示例：NetworkService）
+# 1) 安装（管理员 PowerShell，或右键"以管理员身份运行"exe）
+.\DotNet.Yarp.Reverse.Proxy.Gateway.Service.exe -install
+
+# 2) 改成内置低权限账户
 sc.exe config YarpGateway obj= "NT AUTHORITY\NetworkService" password= ""
 ```
 
-改账户后要重新授权：
+改账户后**必须重新授权，四处缺一不可**。少任何一处都会表现为"能启动但功能不全"，且不一定有明确错误：
 
-- 发布目录：**读取**（配置、静态文件、程序集）
-- 日志目录（`Log\`）：**写入**
-- 证书私钥（若用证书存储）：`certlm.msc` → 证书 → 所有任务 → 管理私钥 → 添加该账户「读取」
+| 位置 | 权限 | 缺失后的现象 |
+| --- | --- | --- |
+| 发布目录 | 读取 + 执行 | 服务直接起不来（事件日志 7000/7009） |
+| `Config\` | 写入 | 启动失败——Agent 首次启动要生成 `Agent/Core/Socket.config`，目录只读即中止 |
+| `Log\` | 写入 | 能启动，但文件日志静默丢失（`XTrace` 写不进去也不报错） |
+| 证书私钥 | 读取 | 能启动，TLS 握手失败（只有 `certlm` 能给，`icacls` 覆盖不到） |
 
-> S2 会提供 `scripts/install-service.ps1` 把这些一次做完。
+```powershell
+$dir  = 'C:\Gateway'
+$acct = 'NT AUTHORITY\NetworkService'
+
+icacls $dir            /grant "${acct}:(OI)(CI)RX"   # 读 + 执行
+icacls "$dir\Config"   /grant "${acct}:(OI)(CI)M"    # 改：需生成 Agent/Core/Socket.config
+icacls "$dir\Log"      /grant "${acct}:(OI)(CI)M"    # 改：写日志
+```
+
+证书私钥：`certlm.msc` → 证书 → 目标证书 → 所有任务 → 管理私钥 → 添加该账户「读取」。
+用 pfx 文件而非证书存储时跳过这一步，但要让 pfx 本身对该账户可读（同样属于发布目录 ACL）。
+
+> **为什么没有安装脚本**：`NewLife.Agent` 的 `-install` 要求**提升权限的交互式上下文**，官方流程
+> 就是"右键 → 以管理员身份运行"。在外面包一层 PowerShell 只会多一个失败点：用户可能在未提升的
+> shell 里双击脚本，而 UAC 在非交互场景下无法弹窗（静默失败）。何况脚本也替代不了目标机验收。
+> 因此这里保留手工步骤，但把"改账户后必须授权的四个位置"写全——这是**唯一会静默失败**的地方。
 
 ---
 

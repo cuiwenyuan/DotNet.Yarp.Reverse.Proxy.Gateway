@@ -9,9 +9,10 @@ same hosting logic on Windows, Linux and containers.
 >
 > Targets `net6.0` / `net8.0` / `net10.0` (examples use `net10.0`).
 >
-> **Status**: S1 (working host) is complete and smoke-tested. From S2, **TLS endpoints (store first,
-> pfx fallback, SNI)** and the **configurable drain window** are implemented and verified end to end;
-> the service-account ACL script and load testing are still pending.
+> **Status**: S1 (working host) is complete and smoke-tested. S2 is **closed** — **TLS endpoints (store
+> first, pfx fallback, SNI)** and the **configurable drain window** are implemented and verified end to
+> end. The service account and directory ACLs are **manual steps** (section 7; no script ships with the
+> package — see the rationale there). Load testing and full on-machine acceptance belong to S3.
 
 ---
 
@@ -264,16 +265,47 @@ Start with generous thresholds, observe for a week, then tighten.
 
 ---
 
-## 7. Service account (S2 will ship a script)
+## 7. Service account (manual, no script shipped)
 
 Agent installs as **`LocalSystem`** by default — too privileged for a public gateway. Change it:
 
 ```powershell
+# 1) install (elevated PowerShell, or right-click the exe -> Run as administrator)
+.\DotNet.Yarp.Reverse.Proxy.Gateway.Service.exe -install
+
+# 2) switch to a built-in low-privilege account
 sc.exe config YarpGateway obj= "NT AUTHORITY\NetworkService" password= ""
 ```
 
-Then re-grant: **read** on the publish directory, **write** on `Log\`, and **read** on the
-certificate private key (if using the certificate store).
+Re-granting is mandatory afterwards — **all four locations**. Missing any one of them shows up as
+"starts but does not quite work", often without a clear error:
+
+| Location | Permission | Symptom when missing |
+| --- | --- | --- |
+| Publish directory | Read + Execute | Service will not start (event log 7000/7009) |
+| `Config\` | Write | Startup aborts — Agent generates `Agent/Core/Socket.config` on first run; a read-only dir fails immediately |
+| `Log\` | Write | Starts fine, but file logs vanish silently (`XTrace` cannot write and does not complain) |
+| Certificate private key | Read | Starts fine, TLS handshake fails (only `certlm` can grant this; `icacls` cannot reach it) |
+
+```powershell
+$dir  = 'C:\Gateway'
+$acct = 'NT AUTHORITY\NetworkService'
+
+icacls $dir            /grant "${acct}:(OI)(CI)RX"   # read + execute
+icacls "$dir\Config"   /grant "${acct}:(OI)(CI)M"    # modify: Agent/Core/Socket.config generation
+icacls "$dir\Log"      /grant "${acct}:(OI)(CI)M"    # modify: log writes
+```
+
+Certificate private key: `certlm.msc` → certificate → All Tasks → Manage Private Keys → add the
+account with **Read**. Using a pfx file instead of the store skips this step, but the pfx itself must
+be readable by the account (covered by the publish-directory ACL).
+
+> **Why no install script**: `NewLife.Agent`'s `-install` requires an **elevated interactive context** —
+> the official flow is "right-click → Run as administrator". Wrapping it in PowerShell only adds a
+> failure point: a user may double-click the script from a non-elevated shell, and UAC cannot prompt
+> in a non-interactive session (it fails silently). A script would not replace validation on the
+> target machine either. So the manual steps stay — but all four ACL targets are spelled out, because
+> that is the **only part that fails silently**.
 
 ---
 

@@ -348,7 +348,7 @@ This belongs to the pre-existing out-of-scope item "real-environment soak/load t
 | 2 | Wrong ContentRoot under a service → all 404 | High | Explicit `ContentRootPath` (7.1) + log the effective config path at startup |
 | 3 | No-arg run opens a menu, breaking ops scripts | High | Three-way entry split (7.2) + regression test "no args → listening" |
 | 4 | Default `admin/admin` panel on 5580 | High | Panel off by default (7.3); force password + loopback when enabled |
-| 5 | `LocalSystem` privileges | High | Specify a low-privilege account at install; ship the ACL script (5.1 #8) |
+| 5 | `LocalSystem` privileges | High | Specify a low-privilege account at install; all four ACL grants are documented as manual steps (deployment doc section 7) |
 | 6 | Fighting IIS over port 80 | Medium | Decide topology first (4.2 ②); installer detects port 80 and fails loudly |
 | 7 | Certificate renewal does not take effect | Medium | Prefer certificate-store lookup over pfx; document the restart policy |
 | 8 | Hard-cutting long-lived connections on stop | Medium | Configurable drain window (5.1 #7), 30 s default |

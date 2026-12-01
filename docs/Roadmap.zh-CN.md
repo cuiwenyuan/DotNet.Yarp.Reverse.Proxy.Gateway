@@ -56,7 +56,7 @@ src/
 | 阶段 | 任务 | 验收标准 |
 | --- | --- | --- |
 | **S1 宿主可用** ✅ | ~~①新建 `Gateway.Hosting`…②`Gateway.Web` 改为调用 `Hosting`…③新建 `Gateway.Service`…~~ **全部完成（2026-11-24）**：`Hosting` 承载管线/校验/负载策略/CLI；`Web/Program.cs` 已缩为 3 行薄壳；`Service` 含 `ServiceBase` 宿主、入口三分流、`ContentRootPath=AppContext.BaseDirectory`、面板关闭 | **已验证**：三框架 0 错误；单测 22/22；两宿主 `--test-config` 均 OK；Web 前台直跑 `/`、`/health`、`/admin/status`、`/metrics` 正常；Service 无参数直跑同样正常；`-run` 路径下 `StartWork` 接通 Kestrel（18091 监听成功）；代理链路 `/api/probe` 经 rewrite、LB、健康检查切换后返回 200 |
-| **S2 生产就绪**（部分完成） | ①Kestrel 端点与 TLS（证书存储 `Subject`/`Thumbprint` 优先，pfx 兜底，SNI 多域名）✅ 完成 ②排空窗口可配置 `Gateway:Shutdown:DrainSeconds`（0–600，对齐 `HostOptions.ShutdownTimeout`）✅ 完成 ③服务账户改低权限 + 目录 ACL 脚本 ④安装/卸载脚本、发布产物 `gateway-service-<tfm>-v<版本>.zip` ⑤文档 `docs/Windows-Service-Deployment.{zh-CN,en}.md` + README 同步 ✅ 完成 | ①② 已验证（见下方进度）；整体验收仍需在目标机完成一次"安装→代理→热重载→停止→卸载"全流程 + `sc.exe failure` 恢复策略 |
+| **S2 生产就绪** ✅ 结项 | ①Kestrel 端点与 TLS（证书存储 `Subject`/`Thumbprint` 优先，pfx 兜底，SNI 多域名）✅ 完成 ②排空窗口可配置 `Gateway:Shutdown:DrainSeconds`（0–600，对齐 `HostOptions.ShutdownTimeout`）✅ 完成 ③~~服务账户改低权限 + 目录 ACL 脚本~~ **2026-12-01 主动关闭**，改由部署文档手工步骤覆盖 ④~~安装/卸载脚本~~ **2026-12-01 主动关闭**：`-install`/`-uninstall` 已由 NewLife.Agent 提供，官方要求右键管理员执行；产物 `gateway-service-<tfm>-v<版本>.zip` 已在 CI ⑤文档 `docs/Windows-Service-Deployment.{zh-CN,en}.md` + README 同步 ✅ 完成 | ①② 已验证（见下方进度）；③④ 决策理由见下方进度；"安装→代理→热重载→停止→卸载"全流程验收移交 S3 在目标机执行 |
 | **S3 验证** | ①真实 SCM 生命周期（含断电/重启后自恢复）②同配置下 IIS vs Service 压测（小包高频 + 大文件，RPS/p50/p99/CPU/工作集）③长连接排空实测 | 压测结论写入评估报告；评估状态从"已评估"升级为"已验证" |
 
 **进度**：S1 已完成（实际约 1 人日，含 `Hosting` 抽取与双宿主冒烟）。S2 已完成 ②⑤ 与 ①：
@@ -70,7 +70,16 @@ src/
 - 同时修掉一个只有真实环境才会暴露的坑：控制台输出被重定向时中文变乱码（Windows 默认代码页 936），
   现改为重定向时自动切 UTF-8。
 
-剩余：③服务账户 ACL 脚本、④安装/卸载脚本（产物 zip 已在 CI 中）。
+**S2 收尾决策（2026-12-01）：③④ 主动关闭，S2 就此结项。**
+理由：`NewLife.Agent` 的 `-install` 要求**提升权限的交互式上下文**，官方流程就是"右键 → 以管理员身份运行 exe"。
+在外面包一层 PowerShell 只会多一个失败点——用户可能在未提升的 shell 里双击脚本，而 UAC 在非交互场景无法弹窗（静默失败），
+脚本也替代不了目标机验收。安装/卸载命令本身已由 Agent 提供（`-install`/`-uninstall`/`-status`/`-restart`），
+CI 也已产出 `gateway-service-<tfm>-v<版本>.zip`，所以 ④ 的实际缺口只是"脚本章节"。
+
+ACL 知识没有随之丢弃：部署文档第 7 节已把**改账户后必须授权的四个位置**连现象一起写全——
+发布目录 `RX`、`Config\` **写**、`Log\` **写**、证书私钥**读**。
+其中"`Config\` 需要写权限"是此前文档缺失的一条真实坑：Agent 首次启动要生成
+`Config/{Agent,Core,Socket}.config`，目录只读会**直接启动失败**（而不是降级运行）。
 
 S3 视压测环境而定。
 
@@ -116,7 +125,7 @@ S3 视压测环境而定。
 | 只读 Dashboard 状态页 | 把 `/admin/status` + `/metrics` 变成人看得懂的页面 | 与 Agent 面板职责重叠，先想清楚"给谁看" |
 | gRPC / WebSocket 专项验证 | 现在只是"透传应该没问题"，没有用例证明 | 需要后端 stub + 客户端压测脚本 |
 | 自管 TLS / HTTP/2 下的吞吐 | 现在只验证了证书加载与握手失败能被拦住，没测 TLS 加解密的 CPU 代价与 HTTP/2 多路复用表现 | 需要压测客户端支持 TLS + h2（`GatewayBench` 目前只跑 h1 明文） |
-| 真实 SCM 服务形态压测 | 压测全是 console 直跑；服务模式下 LocalSystem→低权限账户、无控制台、`ContentRoot=AppContext.BaseDirectory`，线程池与 GC 行为可能不同 | 依赖 S2 剩余（账户 ACL + 安装脚本） |
+| 真实 SCM 服务形态压测 | 压测全是 console 直跑；服务模式下 LocalSystem→低权限账户、无控制台、`ContentRoot=AppContext.BaseDirectory`，线程池与 GC 行为可能不同 | 需真机 + 按部署文档第 7 节手工改低权限账户（不再依赖脚本） |
 | 延长 soak 到 4–8 小时 | 40 分钟只够排除"明显泄漏"；每请求几字节量级的慢漏需要更长时间才显著 | 直接 `scripts/soak.ps1 -DurationMinutes 240`；建议夜间跑，同时把 `LogLevel` 保持 `Warn` 避免磁盘写爆 |
 
 ## 4. 已完成（归档，便于回溯）

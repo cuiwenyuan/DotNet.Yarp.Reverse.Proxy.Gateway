@@ -57,7 +57,7 @@ Cost: `Gateway.Hosting` will depend on YARP while `Core` still will not — **th
 | Stage | Tasks | Acceptance |
 | --- | --- | --- |
 | **S1 host works** ✅ | ~~① Create `Gateway.Hosting`… ② switch `Gateway.Web`… ③ create `Gateway.Service`…~~ **All done (2026-11-24)**: `Hosting` owns the pipeline/validation/LB/CLI; `Web/Program.cs` is a 3-line shell; `Service` has the `ServiceBase` host, three-way entry split, `ContentRootPath=AppContext.BaseDirectory`, panel off | **Verified**: 3 TFMs build with 0 errors; 22/22 tests; both hosts pass `--test-config`; Web direct run serves `/`, `/health`, `/admin/status`, `/metrics`; Service no-arg run identical; the `-run` path proves `StartWork` starts Kestrel (listening on 18091); proxy chain `/api/probe` returns 200 after rewrite + LB + health-check failover |
-| **S2 production-ready** (partial) | ① Kestrel endpoints and TLS (certificate store `Subject`/`Thumbprint` first, pfx fallback, SNI) ✅ ② Configurable drain window `Gateway:Shutdown:DrainSeconds` (0–600, aligned with `HostOptions.ShutdownTimeout`) ✅ ③ Low-privilege service account + directory ACL script ④ Install/uninstall scripts and the `gateway-service-<tfm>-v<version>.zip` artifact ⑤ Docs + README sync ✅ | ①② verified (see progress); overall acceptance still needs a full install → proxy → hot reload → stop → uninstall cycle on the target machine plus `sc.exe failure` recovery |
+| **S2 production-ready** ✅ closed | ① Kestrel endpoints and TLS (certificate store `Subject`/`Thumbprint` first, pfx fallback, SNI) ✅ ② Configurable drain window `Gateway:Shutdown:DrainSeconds` (0–600, aligned with `HostOptions.ShutdownTimeout`) ✅ ③ ~~Low-privilege service account + directory ACL script~~ **closed 2026-12-01**, covered by manual steps in the deployment docs ④ ~~Install/uninstall scripts~~ **closed 2026-12-01**: `-install`/`-uninstall` ship with NewLife.Agent, whose official flow requires Run-as-administrator; the `gateway-service-<tfm>-v<version>.zip` artifact is already in CI ⑤ Docs + README sync ✅ | ①② verified (see progress); ③④ rationale below; the full install → proxy → hot reload → stop → uninstall cycle moves to S3 on the target machine |
 | **S3 validation** | ① Real SCM lifecycle (including power-loss/reboot recovery) ② Same-config IIS vs Service load test (small high-frequency + large transfers; RPS, p50/p99, CPU, working set) ③ Long-lived connection drain test | Load-test results written into the assessment; status upgraded from "assessed" to "verified" |
 
 **Progress**: S1 done (~1 person-day including the `Hosting` extraction and dual-host smoke).
@@ -75,7 +75,19 @@ S2 items ①②⑤ are done:
 - Also fixed a real-world-only trap: redirected console output garbled Chinese (Windows code page 936);
   it now switches to UTF-8 when output is redirected.
 
-Remaining: ③ service-account ACL script and ④ install/uninstall scripts (the artifact zip is already in CI).
+**S2 wrap-up decision (2026-12-01): ③④ closed, S2 is done.**
+Rationale: `NewLife.Agent`'s `-install` requires an **elevated interactive context**; the official flow is
+"right-click the exe → Run as administrator". Wrapping it in PowerShell only adds a failure point — the
+script may be launched from a non-elevated shell, and UAC cannot prompt in a non-interactive session
+(silent failure). A script would not replace validation on the target machine either. The install and
+uninstall commands already ship with Agent (`-install`/`-uninstall`/`-status`/`-restart`) and CI already
+produces `gateway-service-<tfm>-v<version>.zip`, so the only real gap in ④ was the script chapter.
+
+The ACL knowledge is not lost: section 7 of the deployment docs now spells out all four grant targets
+with their symptoms — publish directory `RX`, `Config\` **write**, `Log\` **write**, certificate private
+key **read**. The "`Config\` needs write access" item was missing before and is a genuine trap: Agent
+generates `Config/{Agent,Core,Socket}.config` on first start, and a read-only directory makes startup
+**fail outright** rather than degrade.
 S3 depends on the load-test environment.
 
 ### 1.5 Four traps to read before implementing
@@ -120,7 +132,7 @@ See [Performance Baseline and P0 Optimizations](Performance-Baseline.en.md).
 | Read-only dashboard page | Make `/admin/status` + `/metrics` human-readable | Overlaps with the Agent panel; decide "for whom" first |
 | Dedicated gRPC / WebSocket validation | Today it is "should pass through", with no test proving it | Needs a backend stub and a client load script |
 | Throughput under self-managed TLS / HTTP/2 | Only certificate loading and handshake rejection are verified; the TLS crypto cost and h2 multiplexing are unmeasured | Needs a TLS + h2 capable load client (`GatewayBench` currently speaks plain h1 only) |
-| Load test in the real SCM service shape | All benchmarks run as a console app; under a service account (low privilege, no console, `ContentRoot=AppContext.BaseDirectory`) thread-pool and GC behaviour may differ | Depends on the rest of S2 (account ACL + install scripts) |
+| Load test in the real SCM service shape | All benchmarks run as a console app; under a service account (low privilege, no console, `ContentRoot=AppContext.BaseDirectory`) thread-pool and GC behaviour may differ | Needs a real machine and the manual account switch in section 7 of the deployment docs (no script dependency) |
 | Extend the soak to 4–8 h | 40 minutes only rules out obvious leaks; a slow leak of a few bytes per request needs much longer to surface | `scripts/soak.ps1 -DurationMinutes 240`, ideally overnight, keeping `LogLevel=Warn` so the disk does not fill |
 
 ## 4. Done (archive for traceability)
