@@ -31,6 +31,11 @@
              Link="appsettings.json"
              CopyToOutputDirectory="PreserveNewest"
              CopyToPublishDirectory="PreserveNewest" />
+    <!-- 日志级别与落盘参数同样只维护一份：服务宿主发布后同样能用 Config\Core.config 调级别。 -->
+    <Content Include="..\DotNet.Yarp.Reverse.Proxy.Gateway.Web\Config\Core.config"
+             Link="Config\Core.config"
+             CopyToOutputDirectory="PreserveNewest"
+             CopyToPublishDirectory="PreserveNewest" />
     <Content Include="..\DotNet.Yarp.Reverse.Proxy.Gateway.Web\wwwroot\**"
              Link="wwwroot\%(RecursiveDir)%(Filename)%(Extension)"
              CopyToOutputDirectory="PreserveNewest"

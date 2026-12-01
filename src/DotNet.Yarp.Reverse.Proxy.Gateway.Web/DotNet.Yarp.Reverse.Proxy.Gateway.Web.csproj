@@ -14,5 +14,13 @@
          这样「Web 宿主不知道自己依赖 YARP」，与 Service 宿主的依赖图完全对称。 -->
     <ProjectReference Include="..\DotNet.Yarp.Reverse.Proxy.Gateway.Hosting\DotNet.Yarp.Reverse.Proxy.Gateway.Hosting.csproj" />
   </ItemGroup>
+  <ItemGroup>
+    <!-- 网关自有日志的唯一级别来源（NewLife Setting）。预置一份而不是等首次运行自动生成，
+         是为了让"能改哪个开关"在部署目录里直接可见——否则级别这件事只能靠翻文档才知道。 -->
+    <!-- Web SDK 默认已把项目目录下的文件当 Content 收录，这里只补"复制到输出/发布目录"。 -->
+    <Content Update="Config\Core.config"
+             CopyToOutputDirectory="PreserveNewest"
+             CopyToPublishDirectory="PreserveNewest" />
+  </ItemGroup>
 
 </Project>

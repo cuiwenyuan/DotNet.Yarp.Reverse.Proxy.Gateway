@@ -460,7 +460,7 @@ Example:
 | `LocationRewrite:Enabled` | `true` | Rewrite redirect Location |
 | `LocationRewrite:UseRequestHostAsPublic` | `true` | Replace backend absolute Location with request `scheme://host` (equiv `proxy_redirect default`) |
 | `LocationRewrite:Rules` | `[]` | Explicit prefix rewrite rules (Match → Replace) |
-| `ProxyLogging:Enabled` | `true` | Log proxy detail. **Governed by `Logging:LogLevel:Default`**: a level above `Information` (e.g. `Warning`) makes it a zero-cost no-op (no string building, no disk writes); the level is synced to NewLife `XTrace` at startup |
+| `ProxyLogging:Enabled` | `true` | Log proxy detail. **Governed by `LogLevel` in `Config/Core.config`**: a level above `Information` (e.g. `Warn`) makes it a zero-cost no-op (no string building, no disk writes) |
 | `ProxyLogging:MaxBodyBytes` | `65536` | Max body read size (bytes); larger bodies are truncated |
 | `ProxyLogging:LogRequestHeaders` | `false` | Log request headers |
 | `ProxyLogging:LogRequestBody` | `false` | Log request body (off by default: one full copy per request plus sensitive fields on disk) |
@@ -492,10 +492,18 @@ Example:
 | `Compression:Level` | `Fastest` | `Fastest`/`Optimal`/`NoCompression` (`SmallestSize` on .NET 7+); the gateway defaults to `Fastest` |
 | `Compression:MimeTypes` | see below | Compressible MIME allow-list, matched on media type; `text/event-stream` is deliberately absent so SSE keeps streaming |
 | `Compression:EnableForHttps` | `true` | Also compress over HTTPS (the framework defaults to `false`; `true` here for consistent behaviour) |
+| `Logging:File:Enabled` | `true` | Write logs to the `LogPath` from `Config/Core.config` (default `Log/`). Turning it off leaves only the console provider — i.e. no log at all under a Windows service |
 
 **Runtime robustness**: the loopback addresses `127.0.0.1` and `::1` are trusted for `X-Forwarded-*`, so IP filtering and per-IP rate limiting see the real client behind IIS ANCM. Unhandled exceptions are logged and returned as JSON 500 (an already-started response is left untouched). ResponseCache skips full buffering for known responses above 8 MB; cache metadata and body share one entry, and expired entries are reclaimed when the cache is full. **Retry buffers only a ≤64 KB prefix and only for retryable status codes** (200 responses pass through with zero copies), so SSE, large downloads and chunked push stay streaming.
 
-**Where logs land**: NewLife `XTrace` defaults to `TextFileLog` under `<app dir>/gatewayLog/` (10 MB shards, **no total cap**). In small-packet/high-rate workloads that is one line per request and grows fast — for long-running deployments set `Logging:LogLevel:Default` to `Warning` (ProxyLogging then becomes free; ~20% throughput difference in benchmarks), and use `Gateway:NginxAccessLog` (which has a `RetainedFiles` cap) when you need access logs.
+**Logging (two config files, one level)** — gateway logs (middleware / access log / proxy log) and framework logs (YARP / Kestrel) share **one** `ILoggerFactory` pipeline: at startup `XTrace.Log` is replaced by an adapter (`GatewayLogging`), so both sides use the same providers, format and exception stacks. Only the level source differs:
+
+| Log | Level comes from | Notes |
+| --- | --- | --- |
+| Gateway logs (category `Gateway`) | `LogLevel` in `Config/Core.config` | Native NewLife setting; **`Logging:LogLevel` in `appsettings.json` does not override it** |
+| Framework / YARP logs | `Logging:LogLevel` in `appsettings.json` | Same as any ASP.NET Core app |
+
+Files land in `LogPath` from `Config/Core.config` (default `<app dir>/Log/`), sharded per day, split at 10 MB, keeping the newest 200 (≈2 GB cap); `Logging:File:Enabled=false` drops the file provider and leaves the console only. In small-packet/high-rate workloads this is one line per request and grows fast — for long-running deployments set **`LogLevel` in `Config/Core.config` to `Warn`** (ProxyLogging then becomes free; ~20% throughput difference in benchmarks), and use `Gateway:NginxAccessLog` (which has a `RetainedFiles` cap) when you need access logs.
 
 #### Governance metrics (`/metrics`)
 

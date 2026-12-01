@@ -182,9 +182,11 @@ SSE 那一行是最要命的：首包等于整条流的时长，意味着**网�
 1. **NewLife 的 `XTrace` 不读 `Microsoft.Extensions.Logging` 的配置。**
    `appsettings.json` 里写 `Logging:LogLevel:Default=Warning`，对网关自己写的日志（ProxyLogging /
    NginxAccessLog）**完全无效**，它们照旧按 Info 输出。于是"我已经配了 Warning"只是心理安慰。
-2. **日志实际落到 `TextFileLog`，不是控制台。**日志写在 `<程序目录>/gatewayLog/` 下，10MB 一片滚动。
-   压测期间生成了 **873 MB / 88 个分片**，且没有总量上限。生产上按 1000 req/s 估算，
-   每天就是千万级行——这是会打满磁盘的那种设计。
+2. **日志实际落到 `TextFileLog`，不是控制台。**当时日志写在 `<当前目录名>Log/`（如 `gatewayLog/`）下，
+   按 10MB 分片滚动。压测期间生成了 **873 MB / 88 个分片**。
+   NewLife 默认 `LogFileBackups=200`，即**约 2GB 封顶**（超过就删最旧的），所以不会无限增长——
+   但那是"长期稳定写满 2GB"的稳态，对一台只做反向代理的机器仍然是纯浪费。
+   （现在仓库预置了 `Config/Core.config`，`LogPath` 明确为 `Log`，不再随目录名漂移。）
 
 也就是说：20% 的吞吐换来的，是每请求一次字符串拼接 + 一次文件写入。
 
@@ -194,20 +196,38 @@ SSE 那一行是最要命的：首包等于整条流的时长，意味着**网�
 
 | 改动 | 说明 |
 | --- | --- |
-| 启动时同步级别 | `Logging:LogLevel:Default` → `XTrace.Log.Level`（Trace/Debug/Information/Warning/Error/Critical/None 全映射），无法识别时保持原值 |
 | 零成本短路 | `Invoke` 进来先判断"当前会不会输出 Info"，不会就直接透传：不建 `Stopwatch`、不拼串、不碰响应流 |
 | 零分配计时 | `Stopwatch.StartNew()`（每请求一个对象）→ `Stopwatch.GetTimestamp()` 差值 |
 | 去掉二次前缀 | 原来 `EmitLog` 行内已有 `[req=xxx]`，`GatewayLogger.Info` 又拼一遍；改为直写 `XTrace` |
 | `StringBuilder` 预分配 | 默认 16 容量会扩容 4~5 次，按 256 起步 |
 
-修复后 C 组追平 B 组（39,357 vs 38,642），**即"打开 ProxyLogging 但级别为 Warning"与"关掉它"等价**。
-回归用例：`代理日志：级别跨体系同步 + 被过滤时零成本透传`。
+修复后 C 组追平 B 组（39,357 vs 38,642），**即"打开 ProxyLogging 但级别为 Warn"与"关掉它"等价**。
+回归用例：`代理日志：被过滤时零成本透传`。
 
 > ⚠️ 默认 `LogLevel` 仍是 `Information`：需要逐请求明细时保持它，会让日志按 Info 落盘；
-> 只想看告警就把 `Logging:LogLevel:Default` 设成 `Warning`，此时 ProxyLogging 自动零成本。
+> 只想看告警就把 `Config/Core.config` 的 `LogLevel` 设成 `Warn`，此时 ProxyLogging 自动零成本。
 > 若要长期保留访问日志，建议用 `Gateway:NginxAccessLog`（有 `RetainedFiles` 上限），而不是靠 ProxyLogging。
 
-### 4.5 剩余候选（尚未实测）
+### 4.5 后续：把两条日志管道合并成一条（已实施）
+
+4.4 的"启动时把 appsettings 级别推给 XTrace"只是止血：它解决了性能，但没解决**结构**问题——
+进程里始终有两套全局单例（`ILoggerFactory` 与 `XTrace`）、两套配置、两种格式，堆栈与 provider 互不相干。
+最终改为单向桥接：
+
+- `XTrace.Log` 在 `Build` 之后立刻被替换成 `XTraceLoggerAdapter`（继承 NewLife 的 `Logger`），
+  于是网关自有日志直接进 `ILoggerFactory`，与 YARP/Kestrel 用同一批 provider；
+- **级别仍以 NewLife 原生配置为准**（`Config/Core.config` 的 `LogLevel`）。`Logger.Level` 的默认值就是
+  `Setting.Current.LogLevel`，所以不需要也不应该再从 appsettings 反向覆盖——同一个级别只有一处能改；
+- 宿主只额外做一件事：把同一级别登记成 `Gateway` 这个 category 的放行门槛
+  （`AddFilter("Gateway", level)`），否则框架默认的 `Logging:LogLevel:Default` 会把已过闸的日志**二次**丢掉；
+- 新增 `NewLifeFileLoggerProvider`：统一到 `ILoggerFactory` 后默认 provider 只有 Console/Debug，
+  服务与 IIS 场景会一条日志都留不下，文件 sink 必须显式补上（直接用 `TextFileLog`，滚动与保留份数沿用 `Core.config`）。
+
+实测（端到端，非压测）：`appsettings` 把 `Default` 调成 `Warning` 后，`[Gateway] PROXY` 仍然输出
+（证明 Core.config 优先）；把 `Core.config` 的 `LogLevel` 改成 `Warn` 后网关日志归零、`[Yarp]` 日志不受影响，
+请求仍返回 200。启动诊断在被级别过滤时会补写控制台，避免"为了性能把排障线索一起关掉"。
+
+### 4.6 剩余候选（尚未实测）
 
 | 候选 | 现象 | 验证方式 |
 | --- | --- | --- |

@@ -5,8 +5,11 @@ using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Text.Json;
 using DotNet.Yarp.Reverse.Proxy.Gateway.Core;
+using DotNet.Yarp.Reverse.Proxy.Gateway.Core.Logging;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Http.Features;
+using Microsoft.Extensions.Logging;
+using MsLogLevel = Microsoft.Extensions.Logging.LogLevel;
 
 namespace DotNet.Yarp.Reverse.Proxy.Gateway.Tests;
 
@@ -57,7 +60,9 @@ internal static class Program
         await Run("压缩：阈值 0 恢复“一律压缩”语义", TestCompressionZeroThreshold);
         await Run("压缩：收尾全程异步写（同步写会丢 gzip 尾帧）", TestCompressionFinishesWithAsyncWrites);
         await Run("代理日志体记录默认关闭", TestProxyLoggingDefaults);
-        await Run("代理日志：级别跨体系同步 + 被过滤时零成本透传", TestProxyLoggingLevelShortCircuit);
+        await Run("日志适配器：XTrace -> ILoggerFactory（category/级别/异常）", TestLoggingAdapter);
+        await Run("日志文件 provider：级别映射与 category 前缀", TestFileLoggerProvider);
+        await Run("代理日志：被过滤时零成本透传", TestProxyLoggingLevelShortCircuit);
         await Run("重试：200 响应边写边到达（不做整段缓冲）", TestRetryStreamsSuccessResponse);
         await Run("重试：可重试状态码仍会换节点重放", TestRetryReplaysRetryableStatus);
 
@@ -1313,37 +1318,73 @@ internal static class Program
     }
 
     /// <summary>
-    /// 回归：NewLife 的 XTrace 不读 Microsoft.Extensions.Logging 的配置，若不同步就会出现
-    /// "appsettings 写 Warning、网关仍每请求拼一整行 Info 再丢弃"（实测约 20% 吞吐差）。
-    /// 同时验证被过滤时中间件走零成本短路，且不破坏下游链路。
+    /// 回归：网关自有日志必须真的进入 Microsoft.Extensions.Logging 管道。
+    /// 历史问题：XTrace 自成一体、不读 Logging 配置，于是"配置写 Warning、日志照旧按 Info 全量输出"，
+    /// 压测里表现为每请求白拼一整行再扔掉（约 20% 吞吐）。本用例钉死三件事：
+    /// 级别双向映射、category 固定为 Gateway、异常按对象传递（否则堆栈丢失）。
     /// </summary>
-    private static async Task TestProxyLoggingLevelShortCircuit()
+    private static Task TestLoggingAdapter()
     {
-        var original = NewLife.Log.XTrace.Log?.Level;
+        // 1) 级别双向映射：任何一边漏一个级别，日志就会在某一档"凭空消失"
+        Equal(MsLogLevel.Warning, XTraceLoggerAdapter.ToMicrosoft(NewLife.Log.LogLevel.Warn), "Warn 应映射为 Warning");
+        Equal(MsLogLevel.Trace, XTraceLoggerAdapter.ToMicrosoft(NewLife.Log.LogLevel.All), "All 应映射为 Trace");
+        Equal(MsLogLevel.None, XTraceLoggerAdapter.ToMicrosoft(NewLife.Log.LogLevel.Off), "Off 应映射为 None");
+        Equal(NewLife.Log.LogLevel.Info, XTraceLoggerAdapter.FromMicrosoft(MsLogLevel.Information), "Information 应映射为 Info");
+        Equal(NewLife.Log.LogLevel.Fatal, XTraceLoggerAdapter.FromMicrosoft(MsLogLevel.Critical), "Critical 应映射为 Fatal");
+        Equal(NewLife.Log.LogLevel.Off, XTraceLoggerAdapter.FromMicrosoft(MsLogLevel.None), "None 应映射为 Off");
+
+        var sink = new CapturingLoggerFactory();
+        var adapter = new XTraceLoggerAdapter(sink);
         try
         {
-            // 1) 级别映射：.NET 的 LogLevel 名称 -> NewLife 级别
-            Equal(NewLife.Log.LogLevel.Warn, GatewayLogger.ApplyLevel("Warning"), "Warning 应映射为 Warn");
-            Equal(NewLife.Log.LogLevel.Warn, GatewayLogger.ApplyLevel("warning"), "大小写不应影响映射");
-            Equal(NewLife.Log.LogLevel.Off, GatewayLogger.ApplyLevel("None"), "None 应映射为 Off");
-            Equal(NewLife.Log.LogLevel.Info, GatewayLogger.ApplyLevel("Information"), "Information 应映射为 Info");
-            Equal(NewLife.Log.LogLevel.Fatal, GatewayLogger.ApplyLevel("critical"), "Critical 应映射为 Fatal");
+            NewLife.Log.XTrace.Log = adapter;
 
-            // 非法级别必须"原样不动"：先把级别摆到 Info，再喂一个无法识别的值
-            GatewayLogger.ApplyLevel("Information");
-            Check(GatewayLogger.ApplyLevel("verbose") is null, "无法识别的级别应返回 null");
-            Equal(NewLife.Log.LogLevel.Info, NewLife.Log.XTrace.Log!.Level, "无法识别时不应改动当前级别");
+            // 版本横幅每进程只写一次，先触发掉再清空，否则它会混进下面的断言
+            NewLife.Log.XTrace.WriteLine(String.Empty);
+            sink.Entries.Clear();
 
-            // 2) 短路判定本身：Info 被过滤时必须判定为"不记录"
+            Equal(XTraceLoggerAdapter.DefaultCategory, adapter.Category, "网关日志必须落在 Gateway 这个 category 下");
+            Equal("Gateway", sink.LastCategory, "CreateLogger 应使用默认 category");
+
+            // 2) Info：正常透传，消息原样（不走 String.Format，JSON 花括号不受影响）
+            adapter.Level = NewLife.Log.LogLevel.Info;
+            NewLife.Log.XTrace.WriteLine("{\"path\":\"/api/echo\",\"code\":0}");
+            Equal(1, sink.Entries.Count, "Info 应写一条");
+            Equal(MsLogLevel.Information, sink.Entries[0].Level, "Info 应映射为 Information");
+            Equal("{\"path\":\"/api/echo\",\"code\":0}", sink.Entries[0].Message, "含花括号的消息不应被当占位符");
+
+            // 3) 闸门在 NewLife 侧：Warn 及以上才放行，Info 连拼串都不该发生
+            adapter.Level = NewLife.Log.LogLevel.Warn;
+            NewLife.Log.XTrace.WriteLine("dropped");
+            Equal(1, sink.Entries.Count, "Warn 级别下 Info 不应写出");
+
+            NewLife.Log.XTrace.WriteException(new InvalidOperationException("boom"));
+            Equal(2, sink.Entries.Count, "异常应按 Error 写出");
+            Equal(MsLogLevel.Error, sink.Entries[1].Level, "WriteException 应落在 Error");
+            Check(sink.Entries[1].Exception is InvalidOperationException, "异常必须按对象传递，否则堆栈丢失");
+        }
+        finally
+        {
+            NewLife.Log.XTrace.Log = NewLife.Log.Logger.Null;
+        }
+
+        return Task.CompletedTask;
+    }
+
+    /// <summary>级别被过滤时，ProxyLogging 必须零成本透传：不建计时器、不接管响应流。</summary>
+    private static async Task TestProxyLoggingLevelShortCircuit()
+    {
+        var adapter = new XTraceLoggerAdapter(new CapturingLoggerFactory());
+        try
+        {
+            NewLife.Log.XTrace.Log = adapter;
+
             var probe = typeof(ProxyLoggingMiddleware)
                 .GetMethod("IsInfoEnabled", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!;
-            GatewayLogger.ApplyLevel("Warning");
-            Equal(false, (bool)probe.Invoke(null, null)!, "Warning 级别下不应认为 Info 会输出");
-            GatewayLogger.ApplyLevel("Information");
-            Equal(true, (bool)probe.Invoke(null, null)!, "Information 级别下应认为 Info 会输出");
 
-            // 3) 短路路径仍然是完整的透传：调用下游、不接管响应流
-            GatewayLogger.ApplyLevel("Warning");
+            adapter.Level = NewLife.Log.LogLevel.Warn;
+            Equal(false, (bool)probe.Invoke(null, null)!, "Warn 级别下不应认为 Info 会输出");
+
             var nextCalled = 0;
             var middleware = new ProxyLoggingMiddleware(_ => { nextCalled++; return Task.CompletedTask; },
                 new ProxyLoggingOptions { Enabled = true });
@@ -1352,11 +1393,40 @@ internal static class Program
             await middleware.Invoke(context);
             Equal(1, nextCalled, "短路也必须调用下游");
             Equal(body, context.Response.Body, "短路不应接管响应流");
+
+            adapter.Level = NewLife.Log.LogLevel.Info;
+            Equal(true, (bool)probe.Invoke(null, null)!, "Information 级别下应认为 Info 会输出");
         }
         finally
         {
-            if (original.HasValue) NewLife.Log.XTrace.Log!.Level = original.Value;
+            NewLife.Log.XTrace.Log = NewLife.Log.Logger.Null;
         }
+    }
+
+    /// <summary>
+    /// 文件 provider：日志统一进 ILoggerFactory 之后，默认 provider 只有 Console/Debug，
+    /// 服务与 IIS 场景会一条日志都留不下。这个用例确认转发链路（级别映射 + category 前缀）没断。
+    /// </summary>
+    private static Task TestFileLoggerProvider()
+    {
+        var sink = new CapturingNewLifeLog();
+        var provider = new NewLifeFileLoggerProvider(sink, owns: false);
+        var logger = provider.CreateLogger("Yarp");
+
+        logger.Log(MsLogLevel.Information, default, "hello", null, static (s, _) => s);
+        logger.Log(MsLogLevel.Critical, default, "fatal", null, static (s, _) => s);
+
+        Equal(2, sink.Entries.Count, "两条日志都应落盘");
+        Equal(NewLife.Log.LogLevel.Info, sink.Entries[0].Level, "Information 应映射为 Info");
+        Equal("[Yarp] hello", sink.Entries[0].Message, "应带 category 前缀，便于区分网关与框架日志");
+        Equal(NewLife.Log.LogLevel.Fatal, sink.Entries[1].Level, "Critical 应映射为 Fatal");
+
+        // 异常必须原文进文件（否则排障时只剩一句 message）
+        var ex = new InvalidOperationException("boom");
+        logger.Log(MsLogLevel.Error, default, "failed", ex, static (s, _) => s);
+        Check(sink.Entries[2].Message.Contains("boom") && sink.Entries[2].Message.Contains("InvalidOperationException"), "异常类型与消息都必须落盘");
+
+        return Task.CompletedTask;
     }
 
     // ------------------------------------------------------------------ 小工具
@@ -1406,5 +1476,68 @@ internal static class Program
     private static void TryDelete(string dir)
     {
         try { Directory.Delete(dir, recursive: true); } catch { /* 测试清理失败不影响结论 */ }
+    }
+
+    /// <summary>测试用日志工厂：记录每次写入的 category / 级别 / 消息 / 异常。</summary>
+    private sealed class CapturingLoggerFactory : ILoggerFactory
+    {
+        public List<LogEntry> Entries { get; } = new();
+
+        /// <summary>最近一次 CreateLogger 的 category。</summary>
+        public String LastCategory { get; private set; } = String.Empty;
+
+        public ILogger CreateLogger(String categoryName)
+        {
+            LastCategory = categoryName;
+            return new CapturingLogger(this, categoryName);
+        }
+
+        public void AddProvider(ILoggerProvider provider) { }
+
+        public void Dispose() { }
+
+        private void Add(String category, MsLogLevel level, String message, Exception? ex) =>
+            Entries.Add(new LogEntry(category, level, message, ex));
+
+        public sealed record LogEntry(String Category, MsLogLevel Level, String Message, Exception? Exception);
+
+        private sealed class CapturingLogger : ILogger
+        {
+            private readonly CapturingLoggerFactory _owner;
+            private readonly String _category;
+
+            public CapturingLogger(CapturingLoggerFactory owner, String category)
+            {
+                _owner = owner;
+                _category = category;
+            }
+
+            IDisposable? ILogger.BeginScope<TState>(TState state) => null;
+
+            public Boolean IsEnabled(MsLogLevel logLevel) => true;
+
+            public void Log<TState>(MsLogLevel logLevel, EventId eventId, TState state,
+                Exception? exception, Func<TState, Exception?, String> formatter) =>
+                _owner.Add(_category, logLevel, formatter(state, exception), exception);
+        }
+    }
+
+    /// <summary>测试用 NewLife 日志：只记录，不落盘。</summary>
+    private sealed class CapturingNewLifeLog : NewLife.Log.ILog
+    {
+        public List<(NewLife.Log.LogLevel Level, String Message)> Entries { get; } = new();
+
+        public Boolean Enable { get; set; } = true;
+
+        public NewLife.Log.LogLevel Level { get; set; } = NewLife.Log.LogLevel.All;
+
+        public void Write(NewLife.Log.LogLevel level, String format, params Object?[] args) =>
+            Entries.Add((level, String.Format(format, args ?? Array.Empty<Object?>())));
+
+        public void Debug(String format, params Object?[] args) => Write(NewLife.Log.LogLevel.Debug, format, args);
+        public void Info(String format, params Object?[] args) => Write(NewLife.Log.LogLevel.Info, format, args);
+        public void Warn(String format, params Object?[] args) => Write(NewLife.Log.LogLevel.Warn, format, args);
+        public void Error(String format, params Object?[] args) => Write(NewLife.Log.LogLevel.Error, format, args);
+        public void Fatal(String format, params Object?[] args) => Write(NewLife.Log.LogLevel.Fatal, format, args);
     }
 }

@@ -188,9 +188,12 @@ Two findings, both "config looks right, behaviour is not":
 1. **NewLife's `XTrace` does not read `Microsoft.Extensions.Logging` configuration.** Writing
    `Logging:LogLevel:Default=Warning` had **no effect** on the gateway's own logs (ProxyLogging /
    NginxAccessLog); they kept emitting at Info. So the Warning setting was purely decorative.
-2. **Those logs go to `TextFileLog`, not the console** — under `<app dir>/gatewayLog/`, rolling every 10 MB.
-   Benchmarking produced **873 MB across 88 shards with no total cap**. At 1000 req/s that is tens of
-   millions of lines per day: a disk-filling design.
+2. **Those logs go to `TextFileLog`, not the console** — under `<current dir name>Log/` at the time
+   (a directory named `gateway` yielded `gatewayLog/`), rolling every 10 MB. Benchmarking produced
+   **873 MB across 88 shards**. NewLife defaults to `LogFileBackups=200`, i.e. a **≈2 GB cap** (oldest
+   deleted first), so it does not grow without bound — but that is a steady state of a permanently full
+   2 GB on a box that only proxies traffic. (The repo now ships `Config/Core.config` with an explicit
+   `LogPath` of `Log`, so the location no longer drifts with the directory name.)
 
 So the 20% bought one string concatenation plus one file write per request.
 
@@ -200,20 +203,42 @@ No feature changes, no turning logging off — just make configuration effective
 
 | Change | Detail |
 | --- | --- |
-| Sync level at startup | `Logging:LogLevel:Default` → `XTrace.Log.Level` (all of Trace/Debug/Information/Warning/Error/Critical/None); unknown values leave it unchanged |
 | Zero-cost short circuit | `Invoke` first asks "will Info actually be emitted?" If not, pass through: no `Stopwatch`, no string building, no touching the response stream |
 | Allocation-free timing | `Stopwatch.StartNew()` (one object per request) → `Stopwatch.GetTimestamp()` delta |
 | Drop the double prefix | `EmitLog` already writes `[req=xxx]`; `GatewayLogger.Info` added it again — write to `XTrace` directly |
 | `StringBuilder` pre-sizing | default capacity 16 resized 4–5 times; start at 256 |
 
-After the fix group C matches group B (39,357 vs 38,642): **"ProxyLogging on at Warning level" now costs the
-same as turning it off**. Regression test: `代理日志：级别跨体系同步 + 被过滤时零成本透传`.
+After the fix group C matches group B (39,357 vs 38,642): **"ProxyLogging on at Warn level" now costs the
+same as turning it off**. Regression test: `代理日志：被过滤时零成本透传`.
 
 > ⚠️ The default `LogLevel` is still `Information`: keep it for per-request detail (logs go to disk at Info),
-> or set `Logging:LogLevel:Default` to `Warning` and ProxyLogging becomes free automatically.
+> or set `LogLevel` in `Config/Core.config` to `Warn` and ProxyLogging becomes free automatically.
 > For long-term access logging prefer `Gateway:NginxAccessLog` (it has a `RetainedFiles` cap) over ProxyLogging.
 
-### 4.5 Remaining candidates (not yet measured)
+### 4.5 Follow-up: merging the two log pipelines (implemented)
+
+The fix in 4.4 stopped the bleeding but left the structural issue: the process still had two global
+singletons (`ILoggerFactory` and `XTrace`), two configs and two formats, with unrelated providers and
+stack traces. The end state is a one-way bridge:
+
+- right after `Build`, `XTrace.Log` is replaced by `XTraceLoggerAdapter` (a subclass of NewLife's `Logger`),
+  so gateway logs flow straight into `ILoggerFactory` and share providers with YARP/Kestrel;
+- **the level still comes from NewLife's own config** (`LogLevel` in `Config/Core.config`): `Logger.Level`
+  already defaults to `Setting.Current.LogLevel`, so nothing should push it back from appsettings —
+  one level, one place to change it;
+- the host only adds one thing: registers that level as the threshold for the `Gateway` category
+  (`AddFilter("Gateway", level)`). Without it the framework default `Logging:LogLevel:Default` drops the
+  already-approved logs a second time;
+- `NewLifeFileLoggerProvider` is new: after unification the default providers are only Console/Debug, so a
+  service or IIS deployment would keep no log at all. The file sink writes through `TextFileLog`, so
+  rotation and retention still come from `Core.config`.
+
+End-to-end check (not a load test): with `Default` set to `Warning` in `appsettings`, `[Gateway] PROXY`
+lines still appear (proving Core.config wins); setting `LogLevel` to `Warn` in `Core.config` zeroes gateway
+logs while `[Yarp]` lines are unaffected and requests still return 200. Startup diagnostics fall back to
+the console when the level filters them out, so tuning for throughput never hides the troubleshooting trail.
+
+### 4.6 Remaining candidates (not yet measured)
 
 | Candidate | Symptom | How to verify |
 | --- | --- | --- |

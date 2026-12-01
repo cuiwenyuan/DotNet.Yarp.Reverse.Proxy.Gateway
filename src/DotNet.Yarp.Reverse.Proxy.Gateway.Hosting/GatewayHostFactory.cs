@@ -37,12 +37,11 @@ public static class GatewayHostFactory
     {
         var builder = WebApplication.CreateBuilder(options);
 
-        // (0) 日志级别对齐：NewLife 的 XTrace 不读 Microsoft.Extensions.Logging 的配置，
-        //     不同步就会出现"配置写了 Warning，网关自己写的日志仍按 Info 全量输出"
-        //     （ProxyLogging 每请求拼一整行再写掉，压测约 15% 吞吐）。必须早于任何日志调用。
-        var logLevel = GatewayLogger.ApplyLevel(builder.Configuration["Logging:LogLevel:Default"]);
-        if (logLevel is not null)
-            StartupLog.Write($"日志级别已同步到 NewLife XTrace：{logLevel}（来源 Logging:LogLevel:Default）");
+        // (0) 日志管道统一：NewLife 的 XTrace 不读 Microsoft.Extensions.Logging 的配置，
+        //     两套体系并存时"appsettings 写 Warning、网关仍按 Info 全量输出"是必然后果。
+        //     这里把 XTrace 接到 ILoggerFactory 上（见 GatewayLogging），级别仍以
+        //     NewLife 原生配置 Config/Core.config 的 LogLevel 为准。必须早于任何日志调用。
+        var logging = GatewayLogging.Configure(builder);
 
         // (1) YARP 反向代理核心：从 appsettings.json 的 "ReverseProxy" 节点加载路由与集群。
         //     LoadFromConfig 借助 IConfiguration 的 reloadOnChange，修改 appsettings.json 后无需重启即可热加载（等价 nginx -s reload）。
@@ -103,6 +102,11 @@ public static class GatewayHostFactory
         });
 
         var app = builder.Build();
+
+        // 出口替换必须紧挨着 Build：早于任何中间件写日志，晚于 ILoggerFactory 就绪。
+        // 放在这里还有个副作用是好的——XTrace 默认的 TextFileLog 自始至终不会被创建（不重复落盘）。
+        GatewayLogging.Attach(app, logging);
+
         ConfigurePipeline(app);
         return app;
     }
