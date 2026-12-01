@@ -1,4 +1,6 @@
+using System;
 using System.Collections.Concurrent;
+using System.Net;
 using Microsoft.AspNetCore.Http;
 
 namespace DotNet.Yarp.Reverse.Proxy.Gateway.Core;
@@ -7,28 +9,30 @@ namespace DotNet.Yarp.Reverse.Proxy.Gateway.Core;
 /// 限流共享状态（单例）：持有全局令牌桶与 per-IP 分桶，并支持运行时热更新配置。
 /// 配置 + 全局桶打包为不可变代快照，一次 Volatile.Write 发布，请求线程一次读取整代，
 /// 避免"新配置 + 旧令牌桶"跨代组合。纯 BCL 实现。
+/// 分桶键直接用 <see cref="IPAddress"/>（自带 Equals/GetHashCode 且不分配），
+/// 避免每请求一次 <c>RemoteIpAddress.ToString()</c>；时间用单调的 <see cref="Environment.TickCount64"/>。
 /// </summary>
 public sealed class RateLimitState
 {
     private readonly object _gate = new();
-    private readonly ConcurrentDictionary<string, IpBucket> _buckets = new();
+    private readonly ConcurrentDictionary<IPAddress, IpBucket> _buckets = new();
 
     /// <summary>按 IP 分桶的条目：令牌桶 + 最近访问时间（用于空闲回收）。</summary>
     private sealed class IpBucket
     {
-        private long _lastAccessTicks;
+        private long _lastAccessMs;
 
-        public IpBucket(SimpleRateLimiter limiter, long ticks)
+        public IpBucket(SimpleRateLimiter limiter, long nowMs)
         {
             Limiter = limiter;
-            _lastAccessTicks = ticks;
+            _lastAccessMs = nowMs;
         }
 
         public SimpleRateLimiter Limiter { get; }
-        public long LastAccessTicks
+        public long LastAccessMs
         {
-            get => Volatile.Read(ref _lastAccessTicks);
-            set => Volatile.Write(ref _lastAccessTicks, value);
+            get => Volatile.Read(ref _lastAccessMs);
+            set => Volatile.Write(ref _lastAccessMs, value);
         }
     }
 
@@ -38,20 +42,27 @@ public sealed class RateLimitState
         public readonly RateLimitOptions Options;
         public readonly SimpleRateLimiter Global;
 
+        /// <summary>X-Rate-Limit-Limit 头的值：每代常量，预格式化一次，省掉每请求一次 int.ToString()。</summary>
+        public readonly string LimitHeader;
+
         public Generation(RateLimitOptions options)
         {
             Options = options;
             Global = CreateLimiter(options);
+            LimitHeader = options.PerMinute.ToString();
         }
     }
 
     private Generation _generation;
-    private long _lastEvictTicks = DateTime.UtcNow.Ticks;
+    private long _lastEvictMs = Environment.TickCount64;
 
     public RateLimitState(RateLimitOptions options) => _generation = new Generation(options);
 
     /// <summary>当前每分钟配额（用于 X-Rate-Limit-Limit 头）。</summary>
     public int PerMinute => Volatile.Read(ref _generation).Options.PerMinute;
+
+    /// <summary>当前每分钟配额的预格式化字符串（热路径直接用，避免每请求 int.ToString）。</summary>
+    public string LimitHeader => Volatile.Read(ref _generation).LimitHeader;
 
     /// <summary>当前生效的限流配置（热重载后为最新代）。</summary>
     public RateLimitOptions Options => Volatile.Read(ref _generation).Options;
@@ -60,15 +71,15 @@ public sealed class RateLimitState
     /// 尝试获取令牌；返回是否放行与限流头数据。
     /// <paramref name="ip"/> 为空或 PerIp=false 时使用全局桶。
     /// </summary>
-    public SimpleRateLimiter.RateLimitInfo Acquire(string? ip)
+    public SimpleRateLimiter.RateLimitInfo Acquire(IPAddress? ip)
     {
         // 一次读取整代快照：后续 PerIp / MaxIpBuckets / 全局桶都来自同一代配置。
         var generation = Volatile.Read(ref _generation);
         var options = generation.Options;
 
-        if (options.PerIp && !string.IsNullOrEmpty(ip))
+        if (options.PerIp && ip is not null)
         {
-            var now = DateTime.UtcNow.Ticks;
+            var now = Environment.TickCount64;
             if (!_buckets.TryGetValue(ip, out var bucket))
             {
                 // 只对"新 IP"触发回收，且回收按 1 分钟节流，避免满桶后每请求 O(n) 全表扫描。
@@ -81,13 +92,17 @@ public sealed class RateLimitState
 
             if (bucket is not null)
             {
-                bucket.LastAccessTicks = now;
+                bucket.LastAccessMs = now;
                 return bucket.Limiter.TryAcquireDetailed();
             }
         }
 
         return generation.Global.TryAcquireDetailed();
     }
+
+    /// <summary>字符串 IP 重载（保留给管理端 / 测试调用）；解析失败按全局桶处理。</summary>
+    public SimpleRateLimiter.RateLimitInfo Acquire(string? ip)
+        => Acquire(IPAddress.TryParse(ip, out var address) ? address : null);
 
     /// <summary>热重载：构造新代（新配置 + 新全局桶）后原子发布，并清空按 IP 分桶按新参数重建。</summary>
     public void ApplyOptions(RateLimitOptions options)
@@ -103,15 +118,15 @@ public sealed class RateLimitState
     /// <summary>回收空闲 IP 桶；每分钟最多真正扫描一次。</summary>
     private void TryEvictIdleBuckets(RateLimitOptions options, long now)
     {
-        const long scanIntervalTicks = TimeSpan.TicksPerMinute;
-        var last = Interlocked.Read(ref _lastEvictTicks);
-        if (now - last < scanIntervalTicks) return;
-        if (Interlocked.CompareExchange(ref _lastEvictTicks, now, last) != last) return;
+        const long scanIntervalMs = 60_000;
+        var last = Interlocked.Read(ref _lastEvictMs);
+        if (now - last < scanIntervalMs) return;
+        if (Interlocked.CompareExchange(ref _lastEvictMs, now, last) != last) return;
 
-        var idleThresholdTicks = TimeSpan.FromMinutes(Math.Max(1, options.BucketIdleMinutes)).Ticks;
+        var idleThresholdMs = Math.Max(1, options.BucketIdleMinutes) * 60_000L;
         foreach (var kv in _buckets)
         {
-            if (now - kv.Value.LastAccessTicks > idleThresholdTicks)
+            if (now - kv.Value.LastAccessMs > idleThresholdMs)
             {
                 _buckets.TryRemove(kv.Key, out _);
             }
@@ -149,7 +164,8 @@ public class RateLimitMiddleware
     public async Task Invoke(HttpContext context)
     {
         var options = _state.Options;
-        var ip = context.Connection.RemoteIpAddress?.ToString();
+        // 直接传 IPAddress：分桶键不再需要 ToString()，省掉每请求一个字符串分配 + 字符串哈希。
+        var ip = context.Connection.RemoteIpAddress;
 
         // delay 平滑模式：最多重试等待 MaxDelayMs
         var deadline = Environment.TickCount64 + Math.Max(0, options.MaxDelayMs);
@@ -190,8 +206,9 @@ public class RateLimitMiddleware
     private void SetRateLimitHeaders(HttpContext context, SimpleRateLimiter.RateLimitInfo info)
     {
         // 对齐 Ocelot 的 X-Rate-Limit-* 标准响应头
-        context.Response.Headers["X-Rate-Limit-Limit"] = _state.PerMinute.ToString();
-        context.Response.Headers["X-Rate-Limit-Remaining"] = ((long)info.Remaining).ToString();
-        context.Response.Headers["X-Rate-Limit-Reset"] = info.ResetSeconds.ToString();
+        var headers = context.Response.Headers;
+        headers["X-Rate-Limit-Limit"] = _state.LimitHeader;
+        headers["X-Rate-Limit-Remaining"] = ((long)info.Remaining).ToString();
+        headers["X-Rate-Limit-Reset"] = info.ResetSeconds.ToString();
     }
 }

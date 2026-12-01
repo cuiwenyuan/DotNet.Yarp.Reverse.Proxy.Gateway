@@ -16,7 +16,13 @@ public sealed class SimpleRateLimiter
     private readonly double _capacity;
     private readonly double _refillPerMs;
     private double _tokens;
-    private long _lastRefillTicks;
+    private long _lastRefillMs;
+
+    /// <summary>
+    /// 独占锁：令牌桶状态必须原子读写（检查+扣减），分桶后每个 IP 一把，热点不共享。
+    /// 用 object + Monitor 而非 SpinLock —— 令牌不足时 waitMs 计算很短，临界区不到 100ns，
+    /// Monitor 的无竞争路径（约 20ns）优于 SpinLock 的自旋开销。
+    /// </summary>
     private readonly object _gate = new();
 
     /// <summary>
@@ -32,7 +38,9 @@ public sealed class SimpleRateLimiter
         _tokens = _capacity;
         var windowMs = Math.Max(1, window.TotalMilliseconds);
         _refillPerMs = safeRate / windowMs;
-        _lastRefillTicks = DateTime.UtcNow.Ticks;
+        // 单调时钟：DateTime.UtcNow 既贵（每请求一次系统时间读取）又会因 NTP 校时前后跳，
+        // 跳变一次就可能把令牌桶灌满或长期不给令牌。TickCount64 为 int64 毫秒、单调递增。
+        _lastRefillMs = Environment.TickCount64;
     }
 
     /// <summary>尝试获取一个令牌；成功返回 true，被限流返回 false。</summary>
@@ -114,12 +122,12 @@ public sealed class SimpleRateLimiter
     /// <summary>按当前时间惰性补充令牌。</summary>
     private void Refill()
     {
-        var now = DateTime.UtcNow.Ticks;
-        var elapsedMs = (now - _lastRefillTicks) / TimeSpan.TicksPerMillisecond;
+        var now = Environment.TickCount64;
+        var elapsedMs = now - _lastRefillMs;
         if (elapsedMs > 0)
         {
             _tokens = Math.Min(_capacity, _tokens + elapsedMs * _refillPerMs);
-            _lastRefillTicks = now;
+            _lastRefillMs = now;
         }
     }
 }

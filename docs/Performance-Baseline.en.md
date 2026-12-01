@@ -238,17 +238,46 @@ lines still appear (proving Core.config wins); setting `LogLevel` to `Warn` in `
 logs while `[Yarp]` lines are unaffected and requests still return 200. Startup diagnostics fall back to
 the console when the level filters them out, so tuning for throughput never hides the troubleshooting trail.
 
-### 4.6 Remaining candidates (not yet measured)
+### 4.6 Second batch: three hot-path micro-optimizations (no measurable throughput change)
 
-| Candidate | Symptom | How to verify |
+The remaining candidates after the first batch are all "one small allocation per request" class. Same approach: change only the ones that need no external behavior change, then run an interleaved A/B against the previous build.
+
+| Change | Before | After |
 | --- | --- | --- |
-| `RateLimitMiddleware` builds an IP bucket key per request | per-IP bucketing means one `IPAddress.ToString()` per request | disable rate limiting, compare |
-| `NginxAccessLogMiddleware` computes local timezone offset per request | time formatting may run even when disabled | already off by default; confirm no residue |
-| `GatewayMetrics` status-code dictionary write | one dictionary lookup + counter increment per request | `Metrics.Enabled=false` |
-| `SecurityHeadersMiddleware` 5 × `SetIfAbsent` per response | constant headers, could be pre-encoded | disable security headers |
+| Rate-limit bucket key | `RemoteIpAddress.ToString()` per request (string allocation + string hash) | `IPAddress` used directly as the `ConcurrentDictionary` key (own `Equals`/`GetHashCode`, no allocation) |
+| Token bucket clock | `DateTime.UtcNow.Ticks` (twice per request) | `Environment.TickCount64` (monotonic ms, cheaper call) |
+| Status-code counting | `ConcurrentDictionary<int,long>.AddOrUpdate` (bucket lock + delegate) | fixed `long[600]` array with `Interlocked.Increment`, out-of-range goes to `other` |
+| `X-Rate-Limit-Limit` | `int.ToString()` per request | pre-formatted once per config generation |
 
-Same method: **switch off one module at a time, run the same scenarios, record RPS and P99 deltas.**
-No intuition-driven optimization, no structural changes outside the baseline.
+**Interleaved A/B** (alternating the two publishes, one base run then one opt run, 3 rounds, same backend, same config):
+
+| Round | Baseline RPS | Optimized RPS |
+| --- | --- | --- |
+| 1 | 37,547 | 32,289 |
+| 2 | 31,911 | 32,670 |
+| 3 | 32,269 | 32,552 |
+
+Dropping round 1 (a first-process-start outlier): baseline 32,090 → optimized 32,611 (**+1.6%**), P99 **2.49 ms** on both sides, and the direction is not stable.
+
+**Conclusion: at 32 concurrent connections these three changes show no trustworthy gain. They are kept as "more correct mechanics", not as "faster".**
+
+- The monotonic clock removes a real hazard: an NTP correction that steps `DateTime.UtcNow` backwards degrades into "no tokens refilled for a long time" (false rate limiting); a forward jump can fill the bucket instantly.
+- The array counter removes one dictionary lock per request; that could matter only at higher core counts (this machine has 16 cores and cannot push it).
+- One fewer string allocation reduces GC pressure by an amount that is lost in the noise at 33k rps.
+
+### 4.7 One lesson about measurement
+
+Single-run A/B lies. Five consecutive runs of the same build swung the gateway between **30.9k and 33.0k** RPS, and the direct backend swung even more (**111k–146k**, ±13%). That is more than enough to misreport a ±5% change as a big win or a big regression — the first "5% slower after optimizing" reading in this second batch was pure noise.
+
+What works: **alternate base/opt inside the same session** ([`scripts/ab-benchmark.ps1`](../scripts/ab-benchmark.ps1)), restart the gateway between rounds, treat round 1 as warm-up, and read a three-round trend instead of a single number. Always keep the direct numbers as a control: if direct also drops, it is the machine, not the code.
+
+### 4.8 Candidates deliberately dropped
+
+| Candidate | Why we stopped |
+| --- | --- |
+| `SecurityHeadersMiddleware` 5 × `SetIfAbsent` | Constant headers; 5 dictionary lookups show no measurable difference at 33k rps, and caching `StringValues` costs more complexity than it buys |
+| `NginxAccessLogMiddleware` timezone math | Off by default and not on the pipeline when off — no residual cost |
+| Further dissecting governance middleware | Per-middleware cost is now below measurement precision (±3%); going further needs a micro-benchmark (e.g. BenchmarkDotNet), which the two-NuGet constraint forbids |
 
 ---
 
@@ -263,7 +292,10 @@ No intuition-driven optimization, no structural changes outside the baseline.
 - The first P2 hot spot (`ProxyLogging`) is located and fixed: **the question was never whether to log, but
   that the configured level was never heard by NewLife**. After the fix, "logging on at Warning" equals
   "logging off" (≈39k req/s), 20% faster than before.
-- These numbers are the regression baseline for any future performance work.
+- The second P2 batch (rate-limit key / monotonic clock / status array) is a **mechanics fix**: no throughput
+  gain, but it removes the false-rate-limiting hazard from clock steps.
+- These numbers are the regression baseline for any future performance work — and any such work **must use an
+  interleaved A/B; single-run results are not accepted**.
 
 ---
 

@@ -65,6 +65,8 @@ internal static class Program
         await Run("代理日志：被过滤时零成本透传", TestProxyLoggingLevelShortCircuit);
         await Run("重试：200 响应边写边到达（不做整段缓冲）", TestRetryStreamsSuccessResponse);
         await Run("重试：可重试状态码仍会换节点重放", TestRetryReplaysRetryableStatus);
+        await Run("指标：状态码数组分桶计数与越界归入 other", TestMetricsStatusCodeBuckets);
+        await Run("限流：按 IPAddress 分桶（不依赖字符串键）", TestRateLimitIpAddressBuckets);
 
         Console.WriteLine();
         Console.WriteLine($"Tests: {_passed + _failed}, Passed: {_passed}, Failed: {_failed}");
@@ -1306,6 +1308,71 @@ internal static class Program
         Equal(2, attempts, "502 应触发一次重试");
         Equal(200, context.Response.StatusCode, "重试后应是新节点的 200");
         Equal("ok", Encoding.UTF8.GetString(sink.ToArray()), "客户端只应看到重试后的响应体，不能混入首次失败的 502 正文");
+    }
+
+    /// <summary>
+    /// 状态码计数已从 ConcurrentDictionary 换成定长数组（100–699，越界归 other）：
+    /// 热路径从"取桶锁 + 委托调用"降为一次 Interlocked.Increment。本用例钉死映射关系与越界兜底，
+    /// 避免优化把某个状态码算漏（指标一旦漏计，排障时会误判）。
+    /// </summary>
+    private static Task TestMetricsStatusCodeBuckets()
+    {
+        var (metrics, _, _) = NewMetrics();
+
+        metrics.RecordEnd(200, "/a", 1);
+        metrics.RecordEnd(200, "/a", 1);
+        metrics.RecordEnd(404, "/a", 1);
+        metrics.RecordEnd(100, "/a", 1);
+        metrics.RecordEnd(699, "/a", 1);
+        metrics.RecordEnd(0, "/a", 1);     // 越界（低于 100）→ other
+        metrics.RecordEnd(700, "/a", 1);   // 越界（高于 699）→ other
+
+        var snapshot = metrics.GetSnapshot();
+        Equal(2L, snapshot.StatusCodes[200], "200 应计 2 次");
+        Equal(1L, snapshot.StatusCodes[404], "404 应计 1 次");
+        Equal(1L, snapshot.StatusCodes[100], "边界 100 必须落桶");
+        Equal(1L, snapshot.StatusCodes[699], "边界 699 必须落桶");
+        Equal(2L, snapshot.StatusCodes[0], "越界状态码统一归入 other");
+        Check(!snapshot.StatusCodes.ContainsKey(700), "越界状态码不应单独成键");
+        Equal(7L, snapshot.TotalRequests, "总量与分桶无关，应完整计 7");
+
+        var text = metrics.RenderPrometheus();
+        Check(text.Contains("gateway_requests_by_status{code=\"200\"} 2", StringComparison.Ordinal),
+            "Prometheus 应输出 200 的计数");
+        Check(text.Contains("gateway_requests_by_status{code=\"other\"} 2", StringComparison.Ordinal),
+            "Prometheus 应把越界状态码输出为 other 标签");
+        return Task.CompletedTask;
+    }
+
+    /// <summary>
+    /// 限流分桶键改成 IPAddress：热路径不再 RemoteIpAddress.ToString()（每请求一个字符串 + 字符串哈希）。
+    /// 风险是"不同实例不相等"导致每个请求新建一个桶、限流失效，本用例用全新实例打同一 IP 钉死这点。
+    /// </summary>
+    private static Task TestRateLimitIpAddressBuckets()
+    {
+        var state = new RateLimitState(new RateLimitOptions
+        {
+            PerMinute = 1,
+            Burst = 0,
+            DelayEnabled = false,
+            PerIp = true,
+            MaxIpBuckets = 10,
+            BucketIdleMinutes = 30
+        });
+
+        // 每次都是新的 IPAddress 实例（Kestrel 每请求也这样），必须命中同一个桶
+        var first = state.Acquire(System.Net.IPAddress.Parse("10.1.2.3"));
+        var second = state.Acquire(System.Net.IPAddress.Parse("10.1.2.3"));
+        Check(first.Allowed, "同 IP 首次请求应放行");
+        Check(!second.Allowed, "同 IP 第二次请求应被限流（说明命中同一桶，而非每请求新建）");
+
+        var otherIp = state.Acquire(System.Net.IPAddress.Parse("10.1.2.4"));
+        Check(otherIp.Allowed, "不同 IP 必须各自独立分桶");
+
+        // 字符串重载保留（管理端/测试/外部调用）：解析同一 IP 也要落到同一个桶
+        Check(!state.Acquire("10.1.2.3").Allowed, "字符串重载应解析到同一桶");
+        Equal("1", state.LimitHeader, "X-Rate-Limit-Limit 用预格式化常量值");
+        return Task.CompletedTask;
     }
 
     private static Task TestProxyLoggingDefaults()    {

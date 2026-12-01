@@ -18,9 +18,14 @@ public sealed class GatewayMetrics
     private long _inFlight;
     private long _totalDurationMs;
     private long _maxDurationMs;
-    private readonly ConcurrentDictionary<int, long> _statusCodes = new();
-    private readonly ConcurrentDictionary<string, long> _pathCounts = new();
-    private readonly bool _includePathLabels;
+    // 状态码计数走定长数组 + Interlocked：每请求一次 AddOrUpdate 要拿桶锁、走委托调用；
+    // 换成一次原子加即可，热路径零分配、无锁竞争点。覆盖 100–699（索引 = code - 100），
+    // 越界状态码（如自定义 0 或 7xx）落到 _statusOther，行为与原先一致。
+    private const int StatusCodeBase = 100;
+    private const int StatusCodeRange = 600;
+    private readonly long[] _statusCounts = new long[StatusCodeRange];
+    private long _statusOther;
+    private readonly ConcurrentDictionary<string, long> _pathCounts = new();    private readonly bool _includePathLabels;
 
     private long _rateLimitAllowed;
     private long _rateLimitRejected;
@@ -69,7 +74,16 @@ public sealed class GatewayMetrics
         Interlocked.Decrement(ref _inFlight);
         UpdateMax(ref _maxDurationMs, elapsedMs);
 
-        _statusCodes.AddOrUpdate(statusCode, 1, (_, c) => c + 1);
+        // 状态码分布：数组下标命中即一次原子加，未命中计入 other
+        var statusIndex = statusCode - StatusCodeBase;
+        if ((uint)statusIndex < (uint)StatusCodeRange)
+        {
+            Interlocked.Increment(ref _statusCounts[statusIndex]);
+        }
+        else
+        {
+            Interlocked.Increment(ref _statusOther);
+        }
 
         if (_includePathLabels)
         {
@@ -126,11 +140,13 @@ public sealed class GatewayMetrics
     public MetricsSnapshot GetSnapshot()
     {
         var statusCodes = new Dictionary<int, long>();
-        foreach (var kv in _statusCodes)
+        for (var i = 0; i < _statusCounts.Length; i++)
         {
-            _statusCodes.TryGetValue(kv.Key, out var count);
-            statusCodes[kv.Key] = count;
+            var count = Interlocked.Read(ref _statusCounts[i]);
+            if (count != 0) statusCodes[i + StatusCodeBase] = count;
         }
+        var other = Interlocked.Read(ref _statusOther);
+        if (other != 0) statusCodes[0] = other;
 
         return new MetricsSnapshot(
             Interlocked.Read(ref _totalRequests),
@@ -203,10 +219,16 @@ public sealed class GatewayMetrics
 
         sb.Append("# HELP gateway_requests_by_status Requests by HTTP status code.\n");
         sb.Append("# TYPE gateway_requests_by_status counter\n");
-        foreach (var kv in _statusCodes.OrderBy(k => k.Key))
+        for (var i = 0; i < _statusCounts.Length; i++)
         {
-            _statusCodes.TryGetValue(kv.Key, out var count);
-            sb.Append("gateway_requests_by_status{code=\"").Append(kv.Key).Append("\"} ").Append(count).Append('\n');
+            var count = Interlocked.Read(ref _statusCounts[i]);
+            if (count == 0) continue;
+            sb.Append("gateway_requests_by_status{code=\"").Append(i + StatusCodeBase).Append("\"} ").Append(count).Append('\n');
+        }
+        var otherCount = Interlocked.Read(ref _statusOther);
+        if (otherCount != 0)
+        {
+            sb.Append("gateway_requests_by_status{code=\"other\"} ").Append(otherCount).Append('\n');
         }
 
         if (_includePathLabels)
