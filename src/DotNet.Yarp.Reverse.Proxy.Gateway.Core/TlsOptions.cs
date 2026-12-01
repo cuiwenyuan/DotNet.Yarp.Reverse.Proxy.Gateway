@@ -38,6 +38,18 @@ public class TlsEndpointOptions
     public int Port { get; set; } = 443;
 
     /// <summary>
+    /// 该端点允许的协议：<c>Http1</c> / <c>Http2</c> / <c>Http1AndHttp2</c>，留空表示用 Kestrel 默认。
+    ///
+    /// 为什么需要它：明文端点（不配证书）在 Kestrel 里只能协商 HTTP/1.1——没有 ALPN 就没有
+    /// 协议协商，默认的 Http1AndHttp2 实际退化成 Http1。gRPC 只走 HTTP/2，要承载它必须
+    /// 显式写 <c>Http2</c>，此时客户端用"prior knowledge"直连（发送 h2 前导帧），
+    /// 等价 nginx 的 <c>listen 8080 http2</c>。典型拓扑是前置 LB 终止 TLS、回源 h2c。
+    ///
+    /// TLS 端点默认已通过 ALPN 协商 h2，通常不用配；配成 <c>Http2</c> 可禁止客户端降级到 1.1。
+    /// </summary>
+    public string Protocols { get; set; } = "";
+
+    /// <summary>
     /// 默认证书。留空表示该端点是纯 HTTP（不启用 TLS）。
     /// </summary>
     public CertificateReference Certificate { get; set; } = new();

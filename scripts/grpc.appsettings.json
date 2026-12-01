@@ -1,0 +1,112 @@
+{
+  "_comment": [
+    "gRPC 压测专用配置（scripts/grpc-benchmark.ps1 会把它覆盖到发布目录的 appsettings.json）。",
+    "与 bench.appsettings.json 的差异只有三处，全都是 gRPC 的必要条件，不是推荐值：",
+    "  1) 集群 HttpRequest.Version=2 + VersionPolicy=RequestVersionExact",
+    "     —— 不写就按默认 HTTP/1.1 转发到上游，gRPC 直接失败（明文上游没有 ALPN 可以协商）。",
+    "  2) 入口端点带 Protocols",
+    "     —— 明文端点默认只能 HTTP/1.1；承载 gRPC 必须显式 Http2（h2c prior knowledge）。",
+    "  3) 两个端点分工",
+    "     —— 8080 只吃 h2（gRPC），8081 留给 HTTP/1.1 的健康检查/指标/管理端点；",
+    "        同一端口不能同时做 h2c 与 HTTP/1.1（明文没有 ALPN，无法按连接协商）。",
+    "其余（放开限流、关缓存、关访问日志、Warn 级日志）与压测配置保持一致，为的是隔离变量。"
+  ],
+  "Logging": {
+    "LogLevel": {
+      "Default": "Warning",
+      "Microsoft.AspNetCore": "Warning",
+      "Yarp": "Warning"
+    }
+  },
+  "AllowedHosts": "*",
+
+  "ReverseProxy": {
+    "Routes": {
+      "grpc-route": {
+        "ClusterId": "grpc-cluster",
+        "Match": { "Path": "/grpc/{**catch-all}" }
+      },
+      "api-route": {
+        "ClusterId": "api-cluster",
+        "Match": { "Path": "/api/{**catch-all}" }
+      }
+    },
+    "Clusters": {
+      "grpc-cluster": {
+        "LoadBalancingPolicy": "RoundRobin",
+        "HttpRequest": {
+          "Version": "2",
+          "VersionPolicy": "RequestVersionExact",
+          "ActivityTimeout": "00:05:00"
+        },
+        "Destinations": {
+          "bench": { "Address": "http://127.0.0.1:5102/" }
+        }
+      },
+      "api-cluster": {
+        "LoadBalancingPolicy": "RoundRobin",
+        "HttpRequest": { "ActivityTimeout": "00:01:00" },
+        "Destinations": {
+          "bench": { "Address": "http://127.0.0.1:5101/" }
+        }
+      }
+    }
+  },
+
+  "Gateway": {
+    "RateLimit": { "PerMinute": 100000000, "Burst": 0, "DelayEnabled": false, "PerIp": true, "MaxIpBuckets": 10000, "BucketIdleMinutes": 30 },
+    "Cors": { "AllowedOrigins": [] },
+    "Auth": { "Required": false, "Keys": [], "Jwt": { "Enabled": false } },
+    "Cache": { "Enabled": false, "DefaultTtlSeconds": 30, "MaxCacheEntries": 10000, "CacheableStatusCodes": [ 200 ] },
+    "Security": { "Enabled": true, "BlockedExtensions": [ "aspx", "asp", "php", "jsp" ], "StatusCode": 403 },
+    "IpFilter": { "Enabled": false, "Allow": [], "Deny": [], "StatusCode": 403 },
+    "RequestSize": { "Enabled": true, "MaxBytes": 33554432, "StatusCode": 413 },
+    "Retry": { "Enabled": true, "MaxRetries": 1, "RetryableStatusCodes": [ 502, 504 ], "RetryOnConnectionError": true, "RetryOnHttp500": false },
+    "CircuitBreaker": { "Enabled": true, "FailureThreshold": 1000000, "OpenSeconds": 30, "HalfOpenMaxRequests": 1, "FailureStatusCodes": [ 500, 502, 503, 504 ], "StatusCode": 503 },
+    "HttpTimeout": { "Enabled": true, "ConnectSeconds": 10 },
+    "Tls": {
+      "Enabled": true,
+      "Endpoints": [
+        { "Name": "grpc-h2c", "Address": "127.0.0.1", "Port": 8080, "Protocols": "Http2" },
+        { "Name": "http", "Address": "127.0.0.1", "Port": 8081 }
+      ]
+    },
+    "Shutdown": { "DrainSeconds": 5 },
+    "Compression": {
+      "Enabled": true,
+      "EnableForHttps": true,
+      "MinimumBodyBytes": 1024,
+      "Level": "Fastest",
+      "MimeTypes": [
+        "text/plain", "text/css", "text/html", "text/xml", "text/json", "text/javascript", "text/markdown", "text/csv",
+        "application/json", "application/xml", "application/ld+json", "application/manifest+json", "application/problem+json",
+        "application/javascript", "application/x-javascript", "application/xhtml+xml",
+        "application/wasm", "image/svg+xml", "application/rtf"
+      ]
+    },
+    "Admin": { "Enabled": true, "Path": "/admin/status", "ReloadEnabled": false, "ReloadPath": "/admin/reload" },
+    "SecurityHeaders": {
+      "Enabled": true,
+      "XFrameOptions": "SAMEORIGIN",
+      "XContentTypeOptions": "nosniff",
+      "ReferrerPolicy": "strict-origin-when-cross-origin",
+      "ContentSecurityPolicy": "",
+      "XPermittedCrossDomainPolicies": "none"
+    },
+    "Metrics": { "Enabled": true, "MetricsPath": "/metrics", "HealthPath": "/health", "IncludePathLabels": false },
+    "LocationRewrite": { "Enabled": false, "UseRequestHostAsPublic": true, "Rules": [] },
+    "ProxyLogging": {
+      "Enabled": true,
+      "MaxBodyBytes": 65536,
+      "LogRequestHeaders": false,
+      "LogRequestBody": false,
+      "LogResponseBody": false,
+      "IgnoreStatusCodes": [],
+      "Json": false,
+      "BodyLogRules": []
+    },
+    "NginxAccessLog": { "Enabled": false, "Format": "combined", "Path": "logs/access.log", "MaxFileBytes": 10485760, "RetainedFiles": 5, "IgnoreStatusCodes": [], "IncludeCorrelationId": false },
+    "CorrelationId": { "Enabled": true, "HeaderName": "X-Request-ID", "EchoResponseHeader": true, "TrustIncoming": true },
+    "ConcurrencyLimit": { "Enabled": false, "MaxConcurrent": 100, "WaitEnabled": false, "MaxWaitMs": 1000, "StatusCode": 503 }
+  }
+}

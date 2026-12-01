@@ -14,12 +14,13 @@ using System.Text.Json;
 // 而且压测要能和 CI/脚本串起来、要能区分"直连"与"经网关"两组数据算开销。
 // 这个工具只做三件事：发压力、收延迟分布、把结果打成可对比的一行。
 //
-// 三个场景（与 tools/GatewayBenchBackend 的三个端点一一对应）：
+// 四个场景（与 tools/GatewayBenchBackend 的端点一一对应）：
 //   json —— 小 JSON API：看每秒请求数与 P99 延迟，最贴近业务网关的真实负载
 //   file —— 大响应下载：看聚合带宽（MB/s），压缩开关在这里体现最明显
 //   sse  —— 长连接事件流：看首包延迟（TTFF）与事件吞吐
 //   ws   —— WebSocket 双向长连接：看消息往返延迟（RTT）与握手速率
 //           （--ws-reconnect 时每条消息后重连，测的才是"升级握手"的成本）
+//   grpc —— 手写 gRPC 客户端（见 Grpc.cs）：看 RPC 吞吐、多路复用、双向流与 trailer 透传
 //
 // 用法：
 //   dotnet run --project tools/GatewayBench -c Release -- \
@@ -96,6 +97,7 @@ static async Task<BenchResult> RunAsync(HttpClient client, BenchOptions options,
         {
             "sse" => RunSseWorkerAsync(client, options, stopAt, collect),
             "ws" => RunWebSocketWorkerAsync(options, stopAt, collect),
+            "grpc" => RunGrpcWorkerAsync(client, options, stopAt, collect),
             _ => RunRequestWorkerAsync(client, options, stopAt, collect, i)
         };
     }
@@ -221,6 +223,53 @@ static async Task<WorkerResult> RunSseWorkerAsync(HttpClient client, BenchOption
 // ---------------------------------------------------------------------------
 
 /// <summary>
+/// gRPC 调用：每个 worker 串行发起 RPC（一元/服务端流/双向流/错误路径），直到时间到。
+/// 一条 h2 连接上可以同时跑多个流，所以 <c>--connections 1 --concurrency 32</c>
+/// 就变成"单连接 32 路复用"，那才是 HTTP/2 该被比较的形状。
+/// </summary>
+static async Task<WorkerResult> RunGrpcWorkerAsync(HttpClient client, BenchOptions options, Int64 stopAt, Boolean collect)
+{
+    var result = new WorkerResult(collect);
+    var expectedStatus = options.GrpcCall == "fail" ? 5 : 0;
+
+    while (Stopwatch.GetTimestamp() < stopAt)
+    {
+        var started = Stopwatch.GetTimestamp();
+        try
+        {
+            var call = await GrpcClient.CallAsync(client, options, CancellationToken.None);
+            result.Protocol ??= call.Protocol;
+            result.Messages += call.Messages;
+            result.Bytes += call.Bytes;
+            result.Requests++;
+
+            if (call.Status is null) result.StatusMissing++;
+            else
+            {
+                result.SampleStatus ??= call.Status.ToString();
+                if (call.Status != expectedStatus) result.StatusMismatch++;
+                if (!call.StatusFromTrailer) result.StatusFromHeader++;
+            }
+
+            if (!call.Ok) result.Errors++;
+        }
+        catch (Exception ex)
+        {
+            result.Errors++;
+            result.Requests++;
+            // 只留第一条：失败率低时最需要的是"哪一类异常"而不是统计分布，
+            // 而把异常吞掉只报个数，会让 0.x% 的失败永远查不出来。
+            result.SampleError ??= ex.GetType().Name + ": " + ex.Message;
+        }
+
+        if (collect) result.Latencies.Add(Stopwatch.GetElapsedTime(started).TotalMilliseconds);
+    }
+    return result;
+}
+
+// ---------------------------------------------------------------------------
+
+/// <summary>
 /// WebSocket 往返：每条连接上"发一帧、等回显"串行循环。
 /// 默认一路连接跑到底（测稳态消息吞吐与 RTT）；<c>--ws-reconnect</c> 时每条消息后关闭重连，
 /// 此时 <c>Connections</c> 就是握手次数——升级请求（GET + Upgrade 头 + 101）是独立于普通
@@ -337,6 +386,13 @@ internal sealed class BenchOptions
     /// </summary>
     public Int32 WsInterval { get; private set; }
 
+    /// <summary>grpc 模式的调用类型：unary | server-stream | bidi | fail。</summary>
+    public String GrpcCall { get; private set; } = "unary";
+    /// <summary>grpc 模式单条消息的 protobuf 文本载荷字节数（默认 64，与 ws 的载荷对齐便于横向比）。</summary>
+    public Int32 GrpcSize { get; private set; } = 64;
+    /// <summary>grpc 模式每次 RPC 的消息条数（双向流=客户端发几条，服务端流=要几条回包）。</summary>
+    public Int32 GrpcCount { get; private set; } = 10;
+
     public static BenchOptions? Parse(String[] args)
     {
         var options = new BenchOptions();
@@ -362,6 +418,9 @@ internal sealed class BenchOptions
                 case "--ws-size" when value is not null: options.WsMessageSize = Math.Clamp(Int32.Parse(value), 1, 1024 * 1024); i++; break;
                 case "--ws-reconnect": options.WsReconnect = true; break;
                 case "--ws-interval" when value is not null: options.WsInterval = Math.Clamp(Int32.Parse(value), 0, 10000); i++; break;
+                case "--grpc-call" when value is not null: options.GrpcCall = value.ToLowerInvariant(); i++; break;
+                case "--grpc-size" when value is not null: options.GrpcSize = Math.Clamp(Int32.Parse(value), 1, 1024 * 1024); i++; break;
+                case "--grpc-count" when value is not null: options.GrpcCount = Math.Clamp(Int32.Parse(value), 1, 1000); i++; break;
                 case "-h":
                 case "--help":
                     PrintHelp();
@@ -372,10 +431,20 @@ internal sealed class BenchOptions
             }
         }
 
-        if (options.Mode is not ("json" or "file" or "sse" or "ws"))
+        if (options.Mode is not ("json" or "file" or "sse" or "ws" or "grpc"))
         {
-            Console.Error.WriteLine($"--mode 只能是 json / file / sse / ws，收到：{options.Mode}");
+            Console.Error.WriteLine($"--mode 只能是 json / file / sse / ws / grpc，收到：{options.Mode}");
             return null;
+        }
+        if (options.Mode == "grpc")
+        {
+            // gRPC 只走 HTTP/2，没有别的可能：这里直接强制，省得每个脚本都要记得加 --http2。
+            options.UseHttp2 = true;
+            if (options.GrpcCall is not ("unary" or "server-stream" or "bidi" or "fail"))
+            {
+                Console.Error.WriteLine($"--grpc-call 只能是 unary / server-stream / bidi / fail，收到：{options.GrpcCall}");
+                return null;
+            }
         }
         if (options.Mode == "ws" && !options.Url.StartsWith("ws://", StringComparison.OrdinalIgnoreCase)
             && !options.Url.StartsWith("wss://", StringComparison.OrdinalIgnoreCase))
@@ -383,11 +452,13 @@ internal sealed class BenchOptions
             Console.Error.WriteLine($"--mode ws 需要 ws:// 或 wss:// 地址，收到：{options.Url}");
             return null;
         }
-        if (options.UseHttp2 && !options.Url.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+        if (options.UseHttp2 && options.Mode != "grpc"
+            && !options.Url.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
         {
-            // Kestrel 只在 TLS 上协商 h2（除显式配置的 h2c）。这里直接拒绝，
-            // 免得"明文 + --http2"被当成 h2 数据拿去对比。
-            Console.Error.WriteLine("--http2 需要 https:// 地址：Kestrel 只在 TLS 上通过 ALPN 协商 h2。");
+            // Kestrel 只在 TLS 上通过 ALPN 协商 h2；明文要走 h2 只能是 h2c（prior knowledge），
+            // 而那是 gRPC 场景，由 --mode grpc / 显式 --http2 明确表达。这里仍然拦住
+            // "http:// + --http2" 的普通 HTTP 压测，免得把连接失败当成慢。
+            Console.Error.WriteLine("--http2 需要 https:// 地址（明文走 h2 只支持 --mode grpc 的 h2c 端点）。");
             return null;
         }
         return options;
@@ -398,7 +469,7 @@ internal sealed class BenchOptions
         用法：GatewayBench --url <地址> [选项]
 
           --url <地址>        目标 URL，必填。例：http://127.0.0.1:8080/api/echo
-          --mode <模式>       json | file | sse | ws（默认 json）
+          --mode <模式>       json | file | sse | ws | grpc（默认 json；grpc 自动走 HTTP/2）
           --concurrency <n>   并发连接数，默认 32
           --duration <秒>     压测时长，默认 15
           --warmup <秒>       预热时长，默认 2
@@ -415,6 +486,9 @@ internal sealed class BenchOptions
           --ws-reconnect      ws 模式每条消息后重连：测升级握手速率（conn/s）而非稳态消息吞吐
           --ws-interval <ms>  ws 模式每条往返后的间隔（0=满速）。测每连接内存时用它把连接压成
                               "活着但空闲"，否则在途缓冲区会主导内存曲线
+          --grpc-call <类型>  grpc 模式：unary | server-stream | bidi | fail（错误状态）
+          --grpc-size <n>     grpc 模式每条消息的 protobuf 文本载荷字节数，默认 64
+          --grpc-count <n>    grpc 模式每次 RPC 的消息条数（双向流=发几条，服务端流=收几条），默认 10
           --out <路径>        把结果以 JSON 写到文件，便于脚本汇总
         """);
 }
@@ -427,6 +501,18 @@ internal sealed class WorkerResult
     public Int64 Events;
     /// <summary>ws 模式下成功建立的 WebSocket 连接数（每条连接一个升级握手）。</summary>
     public Int64 Connections;
+    /// <summary>grpc 模式：收到的响应消息数（一次 RPC 可能含多条）。</summary>
+    public Int64 Messages;
+    /// <summary>grpc 模式：拿不到 grpc-status 的调用数——非零即说明 trailer 没透传。</summary>
+    public Int64 StatusMissing;
+    /// <summary>grpc 模式：grpc-status 与预期不符的调用数。</summary>
+    public Int64 StatusMismatch;
+    /// <summary>grpc 模式：观测到的结束状态（取首个调用，用于报告里标注 OK / NOT_FOUND）。</summary>
+    public String? SampleStatus;
+    /// <summary>首个失败调用的异常（类型 + 消息），用于把"0.x% 失败"直接归因。</summary>
+    public String? SampleError;
+    /// <summary>grpc-status 出现在普通响应头（而非 trailer）的调用数：正常成功响应应为 0。</summary>
+    public Int64 StatusFromHeader;
     /// <summary>首个成功响应实际协商到的协议（"1.1" / "2"）。</summary>
     public String? Protocol;
     public List<Double> Latencies { get; }
@@ -454,6 +540,15 @@ internal sealed class BenchResult
     /// <summary>ws 模式：建立的连接数（= 升级握手次数）与握手延迟分位。</summary>
     public Int64 Connections;
     public Double ConnectP50, ConnectP95;
+    /// <summary>grpc 模式：消息总数、trailer 缺失数、状态不符数。</summary>
+    public Int64 Messages;
+    public Int64 StatusMissing;
+    public Int64 StatusMismatch;
+    public String? GrpcStatus;
+    /// <summary>首个失败调用的异常文本（仅诊断用，不进 JSON）。</summary>
+    public String? SampleError;
+    /// <summary>grpc-status 来自普通响应头的调用数（trailers-only 错误场景预期为全部）。</summary>
+    public Int64 StatusFromHeader;
     public String Mode = "json";
     /// <summary>实际协商到的 HTTP 版本；用 --http2 时若这里不是 2，说明数据不能当 h2 用。</summary>
     public String? Protocol;
@@ -462,6 +557,7 @@ internal sealed class BenchResult
     public Double ConnPerSecond => Seconds > 0 ? Connections / Seconds : 0;
     public Double Mbps => Seconds > 0 ? Bytes / Seconds / 1024 / 1024 : 0;
     public Double EventRate => Seconds > 0 ? Events / Seconds : 0;
+    public Double MessageRate => Seconds > 0 ? Messages / Seconds : 0;
     public Double ErrorRate => Requests > 0 ? (Double)Errors / Requests * 100 : 0;
 
     public static BenchResult Aggregate(WorkerResult[] workers, Double seconds, String mode)
@@ -479,6 +575,12 @@ internal sealed class BenchResult
             result.Bytes += worker.Bytes;
             result.Events += worker.Events;
             result.Connections += worker.Connections;
+            result.Messages += worker.Messages;
+            result.StatusMissing += worker.StatusMissing;
+            result.StatusMismatch += worker.StatusMismatch;
+            result.GrpcStatus ??= worker.SampleStatus;
+            result.SampleError ??= worker.SampleError;
+            result.StatusFromHeader += worker.StatusFromHeader;
             if (worker.Latencies.Count > 0) latencies.AddRange(worker.Latencies);
             if (worker.TimeToFirstByte.Count > 0) ttfb.AddRange(worker.TimeToFirstByte);
             if (worker.ConnectLatencies.Count > 0) connects.AddRange(worker.ConnectLatencies);
@@ -529,6 +631,8 @@ internal sealed class BenchResult
                           + (options.Mode == "ws" ? $" ws-size={options.WsMessageSize}"
                               + (options.WsReconnect ? " reconnect" : "")
                               + (options.WsInterval > 0 ? $" interval={options.WsInterval}ms" : "") : "")
+                          + (options.Mode == "grpc" ? $" grpc={options.GrpcCall} size={options.GrpcSize}"
+                              + (options.GrpcCall is "server-stream" or "bidi" ? $" count={options.GrpcCount}" : "") : "")
                           + $" http={Protocol ?? "?"} duration={Seconds:0.#}s"
                           + (options.AcceptGzip ? " accept-gzip" : ""));
         if (options.Mode == "ws")
@@ -540,6 +644,22 @@ internal sealed class BenchResult
                 Console.WriteLine($"  握手(ms) : p50 {ConnectP50:0.00}  p95 {ConnectP95:0.00}");
             if (Bytes > 0) Console.WriteLine($"  线缆带宽 : {Mbps:0.00} MB/s（{Bytes / 1024.0 / 1024.0:0.0} MB）");
             Console.WriteLine($"  往返(ms) : avg {Mean:0.00}  p50 {P50:0.00}  p90 {P90:0.00}  p95 {P95:0.00}  p99 {P99:0.00}  max {Max:0.00}");
+            Console.WriteLine();
+            return;
+        }
+        if (options.Mode == "grpc")
+        {
+            var expected = options.GrpcCall == "fail" ? 5 : 0;
+            Console.WriteLine($"  调用数   : {Requests}（失败 {Errors}，{ErrorRate:0.00}%）");
+            Console.WriteLine($"  调用吞吐 : {Rps:0.0} rpc/s");
+            Console.WriteLine($"  消息吞吐 : {MessageRate:0.0} msg/s（共 {Messages} 条）");
+            if (Bytes > 0) Console.WriteLine($"  回包载荷 : {Mbps:0.00} MB/s（{Bytes / 1024.0 / 1024.0:0.0} MB）");
+            Console.WriteLine($"  延迟(ms) : avg {Mean:0.00}  p50 {P50:0.00}  p90 {P90:0.00}  p95 {P95:0.00}  p99 {P99:0.00}  max {Max:0.00}");
+            Console.WriteLine($"  grpc-status: 观测 {GrpcStatus ?? "缺失"}（期望 {expected}），"
+                              + $"trailer 缺失 {StatusMissing} 次，状态不符 {StatusMismatch} 次，"
+                              + $"从普通响应头读取 {StatusFromHeader} 次");
+            // 有失败才打：干净的一次压测不该被诊断行打扰。
+            if (SampleError is not null) Console.WriteLine($"  首个失败 : {SampleError}");
             Console.WriteLine();
             return;
         }
@@ -577,6 +697,16 @@ internal sealed class BenchResult
         wsMessageSize = options.Mode == "ws" ? options.WsMessageSize : 0,
         wsReconnect = options.WsReconnect,
         wsIntervalMs = options.WsInterval,
+        grpcCall = options.Mode == "grpc" ? options.GrpcCall : null,
+        grpcSize = options.Mode == "grpc" ? options.GrpcSize : 0,
+        grpcCount = options.Mode == "grpc" ? options.GrpcCount : 0,
+        grpcMessages = Messages,
+        grpcMessagesPerSecond = Math.Round(MessageRate, 2),
+        // 非零即失败信号：说明 grpc-status 这条 trailer 没有穿过来。
+        grpcStatusMissing = StatusMissing,
+        grpcStatusMismatch = StatusMismatch,
+        grpcStatusObserved = GrpcStatus,
+        grpcStatusFromHeader = StatusFromHeader,
         latencyMs = new
         {
             mean = Math.Round(Mean, 3),

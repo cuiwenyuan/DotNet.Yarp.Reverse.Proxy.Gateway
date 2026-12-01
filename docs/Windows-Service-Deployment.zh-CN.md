@@ -151,6 +151,7 @@ dotnet publish src/DotNet.Yarp.Reverse.Proxy.Gateway.Service -c Release -f net10
 | --- | --- |
 | `Address` | IP 字面量、`*`、`0.0.0.0`（仅 IPv4）、`::`（IPv6 任意，双栈）。**不接受主机名**。 |
 | `Port` | 1–65535。 |
+| `Protocols` | 可选，`Http1` / `Http2` / `Http1AndHttp2`，留空沿用 Kestrel 默认。**明文端点要跑 gRPC 必须写 `Http2`**（h2c prior knowledge）；非法值在启动前报错。 |
 | `Certificate` | 留空 = 该端点只跑 HTTP。 |
 | `Subject` | 主题匹配，`CN=gw.example.com` 或裸主机名（按 CN / SAN 匹配）均可。 |
 | `Thumbprint` | 指纹（SHA-1，可带空格）。证书轮换期最精确的锁定方式，与 `Subject` 同时配时优先。 |
@@ -159,6 +160,23 @@ dotnet publish src/DotNet.Yarp.Reverse.Proxy.Gateway.Service -c Release -f net10
 | `Sni` | 同一端口按主机名换证书，等价 nginx 的多个 `server_name + ssl_certificate`；未命中的主机名回退到 `Certificate`。 |
 
 **来源优先级**：配了 `Subject`/`Thumbprint` 就查证书存储；查不到且配了 `PfxPath` 才回退到文件，**并在日志里写明回退原因**（降级不静默）。两者都没有 → 启动直接失败。
+
+**明文 HTTP/2（h2c）与 gRPC**：前置 LB 终止 TLS 后以 h2c 回源是很常见的拓扑，也是 IIS 做不到的。
+明文端点没有 ALPN，Kestrel 默认的 `Http1AndHttp2` 实际只会跑 HTTP/1.1——必须显式写 `Protocols: "Http2"`：
+
+```json
+"Endpoints": [
+  { "Name": "grpc-h2c", "Address": "127.0.0.1", "Port": 8080, "Protocols": "Http2" },
+  { "Name": "http",     "Address": "127.0.0.1", "Port": 8081 }
+]
+```
+
+同一个明文端口不能同时服务 h2c 与 HTTP/1.1（没有 ALPN 就无法按连接协商），所以把 gRPC 与
+`/health`、`/metrics`、`/admin/status` 分到两个端口；`--test-config` 会对"明文但未显式开 Http2"
+的端点给出提示。上游集群还必须配 `HttpRequest.Version=2` +
+`HttpRequest.VersionPolicy=RequestVersionExact`，否则 YARP 会按 HTTP/1.1 转发，h2c 后端直接拒绝。
+完整可运行示例见 `scripts/grpc.appsettings.json`，实测结论见
+[性能基线第 8 节](Performance-Baseline.zh-CN.md#8-grpc手写协议-stub-下的-h2-多路复用与-trailer2026-12-01)。
 
 **pfx 口令不要写明文**：
 

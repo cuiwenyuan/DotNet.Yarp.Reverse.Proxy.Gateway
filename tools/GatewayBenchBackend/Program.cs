@@ -1,39 +1,57 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.Net;
 using System.Net.WebSockets;
 using System.Text;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Server.Kestrel.Core;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
+using DotNet.Yarp.Reverse.Proxy.Gateway.Bench;
 
 // ---------------------------------------------------------------------------
 // 压测用后端（零 NuGet，只依赖框架引用）。
 //
-// 存在的意义：给网关压测提供三个"形状"确定的上游，避免用真实业务系统压测
+// 存在的意义：给网关压测提供几个"形状"确定的上游，避免用真实业务系统压测
 // 时把后端的抖动、GC、业务逻辑混进网关开销里。
 //   1) /api/echo   —— 小 JSON（约 60 字节，低于压缩阈值），代表典型 API 调用
 //   2) /api/file   —— 大响应（默认 1MB，可由 bytes 指定），代表文件下载
 //   3) /api/stream —— SSE 长连接（间隔可控的事件流），代表推送/长连接场景
 //   4) /ws         —— WebSocket 回声，代表双向长连接（聊天/协作/实时推送）
+//   5) /grpc/*     —— 手写 gRPC 存根，代表 HTTP/2 多路复用 + trailer（见 GrpcStub.cs）
 // 另外 /health 供网关主动健康检查与编排脚本探活。
 //
-// 用法：dotnet run --project tools/GatewayBenchBackend -c Release -- --port 5101
+// 两个监听端口：主端口（默认 5101）吃 HTTP/1.1（既有场景原样不动），
+// gRPC 端口（默认 5102）显式 Http2 —— 明文端点没有 ALPN 可协商，不写死 Http2 就只能是 1.1。
+//
+// 用法：dotnet run --project tools/GatewayBenchBackend -c Release -- --port 5101 --grpc-port 5102
 // ---------------------------------------------------------------------------
 
 var port = 5101;
+var grpcPort = 5102;
 for (var i = 0; i < args.Length; i++)
 {
     if (args[i] is "--port" && i + 1 < args.Length) port = int.Parse(args[++i]);
+    else if (args[i] is "--grpc-port" && i + 1 < args.Length) grpcPort = int.Parse(args[++i]);
 }
 
 var builder = WebApplication.CreateBuilder(new WebApplicationOptions { Args = Array.Empty<string>() });
-builder.WebHost.UseUrls($"http://127.0.0.1:{port}");
+// 用 Listen 而不是 UseUrls：UseUrls 出来的端点无法单独指定协议，
+// h2c（明文 HTTP/2）必须显式 HttpProtocols.Http2 才有 prior-knowledge 能力。
+builder.WebHost.ConfigureKestrel(kestrel =>
+{
+    kestrel.Listen(IPAddress.Loopback, port);
+    kestrel.Listen(IPAddress.Loopback, grpcPort, listen => listen.Protocols = HttpProtocols.Http2);
+});
 // 压测时日志本身就是瓶颈：每请求一条 Information 会把吞吐压成日志的吞吐。
 builder.Logging.SetMinimumLevel(LogLevel.Warning);
 
 var app = builder.Build();
+
+// gRPC 存根：四条方法覆盖一元/服务端流/双向流/错误状态。
+GrpcStub.Map(app);
 
 app.MapGet("/health", (HttpContext ctx) =>
 {

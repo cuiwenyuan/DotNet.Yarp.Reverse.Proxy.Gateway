@@ -116,7 +116,8 @@ S3 视压测环境而定。
 | **长稳 soak（已完成 2026-12-01）** | 新增 `scripts/soak.ps1` + `soak.appsettings.json`；两阶段负载用伪造 XFF 打满分桶表、用查询池逼出缓存淘汰；新增 `/metrics` 的 `gateway_ratelimit_buckets` 与 `gateway_ratelimit_buckets_evicted_total` | 40 分钟实测：WS 110–119 MB 无增长、句柄 2948–3055 震荡、分桶严格有界、第 2 段回收 10000 个旧桶、吞吐进入平台无衰减。**未发现泄漏**；4–8 小时量级仍待做 |
 | **TLS / HTTP2（已完成 2026-12-01）** | 新增 `scripts/tls-benchmark.ps1`（自签证书 + 同一进程双端点）；`GatewayBench` 加 `--http2` / `--insecure` / `--connections`，并记录实际协商版本 | 实测：TLS 掉 12.3% 吞吐、CPU 几乎不动；HTTP/2 补回至明文 98.5%；**单连接承载 32 路并发**与 32 连接持平（差 0.8%）；1MB 文件 1,306 MB/s |
 | **WebSocket（已完成 2026-12-01）** | 后端 `/ws` 回声端点、客户端 `--mode ws`、`scripts/ws-benchmark.ps1`；测往返延迟、升级握手速率、每连接内存 | 往返 P99 2.19 ms（HTTP 2.12 ms）、每消息 +0.59 ms；握手 1,725 conn/s；每连接约 46 KB + 2 句柄（1 万连接 ≈ 450 MB）。**网关不是瓶颈，单客户端进程先饱和（63k msg/s）** |
-| **性能空白（已知未覆盖）** | gRPC（h2 上的多路复用 + trailer）、真实 SCM 服务形态压测、`Metrics.IncludePathLabels` 的路径表增长 | 见下节"待评估"；这几项都不在 P0–P2 范围内，属"从没测过"而非"没做完" |
+| **gRPC（已完成 2026-12-01）** | 手写 gRPC stub（真 protobuf 帧 + HTTP/2 trailer，零新增 NuGet）；`GatewayBench` 加 `--mode grpc`，`GatewayBenchBackend` 加四条 gRPC 方法；`scripts/grpc-benchmark.ps1`；`Gateway:Tls.Endpoints[].Protocols` 支持 h2c | 一元：直连 102,813 vs 网关 35,835 rpc/s（34.9%）、P50 +0.557 ms；单连接 32 路 = 多连接 97.6%；服务端流 328k msg/s、双向流 166k msg/s；1MB 243.1 MB/s；`grpc-status` 与 trailers-only 错误全数透传。见[性能基线第 8 节](Performance-Baseline.zh-CN.md#8-grpc手写协议-stub-下的-h2-多路复用与-trailer2026-12-01) |
+| **性能空白（仍已知未覆盖）** | 真实 SCM 服务形态压测、`Metrics.IncludePathLabels` 的路径表增长 | 见下节"待评估"；都不在 P0–P2 范围内，属"从没测过"而非"没做完" |
 
 ## 3. 待评估（有想法，未定）
 
@@ -125,8 +126,8 @@ S3 视压测环境而定。
 | Windows 事件日志输出 | 运维习惯：错误进事件查看器，不必翻文件 | 需要额外包（`Microsoft.Extensions.Logging.EventLog`）或用 `EventLog.WriteEntry` P/Invoke；都与"少包"取向冲突，需权衡 |
 | 轻量 WAF（规则集） | 补 SQL 注入/XSS/路径穿越的基础拦截 | 规则来源与误报率需先验证；纯自研成本高 |
 | 只读 Dashboard 状态页 | 把 `/admin/status` + `/metrics` 变成人看得懂的页面 | 与 Agent 面板职责重叠，先想清楚"给谁看" |
-| gRPC 专项验证 | WebSocket 已实测（见"性能基线"第 7 节）；gRPC 还只是"透传应该没问题"，且它叠加 h2 多路复用与 trailer，与 WS 不是同一条路径 | 需要 gRPC stub（依赖 `Grpc.AspNetCore`，与本项目"两包"约束冲突，可能只在 tools 下用框架引用外的包，需先决策） |
-| 自管 TLS / HTTP/2 下的吞吐 | 现在只验证了证书加载与握手失败能被拦住，没测 TLS 加解密的 CPU 代价与 HTTP/2 多路复用表现 | 需要压测客户端支持 TLS + h2（`GatewayBench` 目前只跑 h1 明文） |
+| ~~gRPC 专项验证~~ ✅ 已完成 | 手写 stub 绕开 `Grpc.AspNetCore`，不增 NuGet；结论见"性能基线"第 8 节 | — |
+| ~~自管 TLS / HTTP/2 下的吞吐~~ ✅ 已完成 | TLS 掉 12.3%、h2 补回 98.5%、1MB 1,306 MB/s；结论见"性能基线"第 6 节 | — |
 | 真实 SCM 服务形态压测 | 压测全是 console 直跑；服务模式下 LocalSystem→低权限账户、无控制台、`ContentRoot=AppContext.BaseDirectory`，线程池与 GC 行为可能不同 | 需真机 + 按部署文档第 7 节手工改低权限账户（不再依赖脚本） |
 | 延长 soak 到 4–8 小时 | 40 分钟只够排除"明显泄漏"；每请求几字节量级的慢漏需要更长时间才显著 | 直接 `scripts/soak.ps1 -DurationMinutes 240`；建议夜间跑，同时把 `LogLevel` 保持 `Warn` 避免磁盘写爆 |
 

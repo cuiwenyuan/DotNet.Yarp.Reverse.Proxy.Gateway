@@ -1,4 +1,5 @@
 using System.Net;
+using Microsoft.AspNetCore.Server.Kestrel.Core;
 
 namespace DotNet.Yarp.Reverse.Proxy.Gateway.Core;
 
@@ -80,6 +81,21 @@ public static class TlsConfigValidator
             var hasDefaultCert = endpoint.Certificate is { IsEmpty: false };
             var sni = endpoint.Sni ?? new Dictionary<string, CertificateReference>();
 
+            if (!TryMapProtocols(endpoint.Protocols, out var protocols, out var protocolError))
+            {
+                error = $"Tls endpoint '{label}': {protocolError}";
+                return false;
+            }
+
+            // 明文端点的默认（或显式 Http1AndHttp2）在 Kestrel 里实际只有 HTTP/1.1：
+            // 没有 TLS 就没有 ALPN，h2 只能靠 prior knowledge 显式开启。这条提示是为了
+            // 拦住"我要在这里跑 gRPC，配了端口却一直 400/连接被重置"的经典误判。
+            if (!hasDefaultCert && protocols is HttpProtocols.None or HttpProtocols.Http1AndHttp2)
+            {
+                notes.Add($"Tls endpoint '{label}': plain-text endpoint serves HTTP/1.1 only "
+                          + "(HTTP/2 needs TLS+ALPN, or set Protocols=Http2 for h2c prior knowledge).");
+            }
+
             if (sni.Count > 0)
             {
                 if (!hasDefaultCert)
@@ -148,6 +164,33 @@ public static class TlsConfigValidator
 
         error = null;
         return true;
+    }
+
+    /// <summary>
+    /// 把配置里的 <c>Protocols</c> 文本翻译成 <see cref="HttpProtocols"/>。
+    /// 空值返回 <see cref="HttpProtocols.None"/>——Kestrel 把 None 解释为"沿用全局设置"，
+    /// 正好对应"这一项不配"。校验与 Kestrel 绑定共用这一份映射，避免两处各写一遍判定。
+    /// </summary>
+    public static bool TryMapProtocols(string? protocols, out HttpProtocols value, out string? error)
+    {
+        error = null;
+        value = HttpProtocols.None;
+
+        if (String.IsNullOrWhiteSpace(protocols)) return true;
+
+        switch (protocols.Trim().ToLowerInvariant())
+        {
+            case "http1": value = HttpProtocols.Http1; return true;
+            case "http2": value = HttpProtocols.Http2; return true;
+            case "http1andhttp2": value = HttpProtocols.Http1AndHttp2; return true;
+            case "http3":
+                error = "Protocols=Http3 is not supported (QUIC needs a separate listener and OS support); "
+                      + "use Http1AndHttp2 or terminate HTTP/3 at the front-end proxy";
+                return false;
+            default:
+                error = $"invalid Protocols '{protocols}' (use Http1, Http2 or Http1AndHttp2)";
+                return false;
+        }
     }
 
     /// <summary>

@@ -145,6 +145,7 @@ upstream load balancer needed:
 | --- | --- |
 | `Address` | IP literal, `*`, `0.0.0.0` (IPv4 only) or `::` (any IPv6, dual stack). **Host names are rejected.** |
 | `Port` | 1–65535. |
+| `Protocols` | Optional: `Http1` / `Http2` / `Http1AndHttp2`; empty means Kestrel's default. **A plaintext endpoint serving gRPC must set `Http2`** (h2c prior knowledge); invalid values fail before startup. |
 | `Certificate` | Leave empty to make the endpoint plain HTTP. |
 | `Subject` | Subject match: `CN=gw.example.com` or a bare host name (matched against CN / SAN). |
 | `Thumbprint` | SHA-1 thumbprint (spaces allowed). The precise way to pin one certificate during rotation; wins over `Subject`. |
@@ -155,6 +156,25 @@ upstream load balancer needed:
 **Source precedence**: if `Subject`/`Thumbprint` is set the store is queried; only when nothing
 matches and `PfxPath` exists does it fall back to the file — **and the fallback reason is logged**
 (no silent degradation). Neither configured → startup fails.
+
+**Cleartext HTTP/2 (h2c) and gRPC**: terminating TLS at a front load balancer and forwarding h2c is a
+common topology — and one IIS cannot provide. A plaintext endpoint has no ALPN, so Kestrel's default
+`Http1AndHttp2` only serves HTTP/1.1; `Protocols: "Http2"` is required explicitly:
+
+```json
+"Endpoints": [
+  { "Name": "grpc-h2c", "Address": "127.0.0.1", "Port": 8080, "Protocols": "Http2" },
+  { "Name": "http",     "Address": "127.0.0.1", "Port": 8081 }
+]
+```
+
+One cleartext port cannot serve h2c and HTTP/1.1 simultaneously (without ALPN there is no per-connection
+negotiation), so put gRPC on its own port and keep `/health`, `/metrics` and `/admin/status` on another.
+`--test-config` warns about plaintext endpoints that do not opt into Http2. The upstream cluster must
+also set `HttpRequest.Version=2` + `HttpRequest.VersionPolicy=RequestVersionExact`, or YARP forwards
+over HTTP/1.1 and the h2c backend rejects the call. See `scripts/grpc.appsettings.json` for a complete
+example and [baseline section 8](Performance-Baseline.en.md#8-grpc-hand-written-stub-h2-multiplexing-and-trailers-2026-12-01)
+for measurements.
 
 **Never put a pfx password in the file**:
 

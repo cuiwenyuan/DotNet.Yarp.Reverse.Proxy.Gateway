@@ -455,11 +455,84 @@ Per-connection memory (fresh gateway process per group, connections paced at 5 m
 > One thing worth recording: the gateway **proxies WebSocket without an explicit `UseWebSockets()`**
 > (YARP's `MapReverseProxy` handles the upgrade internally). The real risk is not a missing middleware but
 > **some middleware taking over the response body after the 101** — compression, retry and body logging all
-> do exactly that. A test now pins that contract (see the test gate, 43 cases).
+> do exactly that. A test now pins that contract (see the test gate, 44 cases).
 
 ---
 
-## 8. Conclusions
+## 8. gRPC: hand-written stub, h2 multiplexing and trailers (2026-12-01)
+
+### 8.1 Why hand-written instead of `Grpc.AspNetCore`
+
+The hard constraint is "at most two NuGet packages in the whole solution". What a reverse proxy must
+actually prove for gRPC is only three things: `application/grpc` length-prefixed frames, HTTP/2 stream
+multiplexing, and **the `grpc-status` response trailer** — all in the BCL. The backend and the client
+therefore each carry a minimal, independent implementation (`tools/GatewayBenchBackend/GrpcStub.cs` and
+`tools/GatewayBench/Grpc.cs`). Payloads use real protobuf (`Echo { string text = 1; int32 seq = 2; }`),
+frames use "1 compressed flag byte + 4-byte big-endian length", and completion status lives in a real
+trailer. The two implementations are **deliberately separate**: if one encodes wrongly and the other
+decodes the same way, the error would validate itself; independent code lets a payload mutated by the
+proxy become visible.
+
+Pass/fail is a hard contract: a call counts only if ① h2 was negotiated ② HTTP 200 ③ message count and
+sequence numbers are right ④ `grpc-status` equals the expectation (0 for success, 5 for the Fail case).
+A missing trailer is a failure.
+
+### 8.2 Configuration prerequisites (also real deployment advice)
+
+- The upstream cluster must set `HttpRequest.Version=2` and `HttpRequest.VersionPolicy=RequestVersionExact`.
+  Without them YARP forwards over HTTP/1.1 and an h2c upstream rejects the request — see
+  `scripts/grpc.appsettings.json`.
+- The plaintext ingress endpoint must set `Protocols=Http2`. Cleartext has no ALPN, so Kestrel's default
+  `Http1AndHttp2` degrades to HTTP/1.1; only an explicit `Http2` enables h2c prior knowledge (equivalent
+  to nginx `listen 8080 http2`). `Protocols` was added to `Gateway:Tls.Endpoints[]` for this, together
+  with startup validation and tests (44 cases in the gate).
+- Port 8080 serves h2c (gRPC) only; 8081 keeps HTTP/1.1 for `/health`, `/metrics`, `/admin/status`.
+  One cleartext port cannot serve h2c and HTTP/1.1 at the same time — without ALPN there is no basis
+  for per-connection negotiation.
+
+### 8.3 Measured results (`scripts/grpc-benchmark.ps1`, 2 rounds, first discarded, even rounds reversed)
+
+| Scenario | Concurrency | Calls/s | Messages/s | P50 ms | P99 ms | Reply MB/s | grpc-status |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Direct backend (h2c) | 32 | 102,813 | 102,813 | 0.222 | 1.749 | 6.7 | 0 |
+| Via gateway, unary | 32 | 35,835 | 35,835 | 0.779 | 2.425 | 2.3 | 0 |
+| Via gateway, unary (32 streams, 1 connection) | 32 | 34,989 | 34,989 | 0.787 | 2.570 | 2.3 | 0 |
+| Via gateway, server stream (10 messages) | 32 | 32,861 | 328,614 | 0.832 | 2.708 | 21.3 | 0 |
+| Via gateway, bidi stream (10 messages) | 32 | 16,647 | 166,465 | 1.692 | 4.336 | 10.8 | 0 |
+| Via gateway, 1 MB message | 8 | 243 | 243 | 29.994 | 83.602 | 243.1 | 0 |
+| Via gateway, error path (trailers-only) | 32 | 35,352 | 0 | 0.810 | 2.380 | 0 | 5 |
+
+- **Unary**: the gateway delivers **34.9%** of direct throughput and adds **0.557 ms** P50
+  (0.222 → 0.779) — the same order as WebSocket's 0.59 ms/message and plain HTTP's ~1 ms fixed cost,
+  not a new gRPC-specific bottleneck.
+- **Multiplexing**: at the same concurrency of 32, using **one h2 client connection** achieves **97.6%**
+  of the 32-connection throughput, with close P99 (2.57 vs 2.43 ms). Connection count no
+  longer determines throughput, consistent with the TLS/HTTP2 round.
+- **Streaming is not buffered**: server streaming reaches 329k msg/s at 0.83 ms P50, bidi 166k msg/s
+  at 1.69 ms — both in the same league as unary. If any middleware accumulated a whole RPC before
+  forwarding, P50 would jump by an order of magnitude.
+- **1 MB messages**: 243.1 MB/s, P99 84 ms; h2 flow control and copies behave, gateway CPU ~23% and
+  peak working set 160 MB — large messages do not inflate memory.
+- **Error path**: a trailers-only `NOT_FOUND(5)` arrives unchanged; zero missing trailers and zero
+  status mismatches across all scenarios, and successful calls read `grpc-status` **from a real trailer**
+  (zero reads from ordinary headers). YARP does forward response trailers and no governance middleware
+  swallows them.
+- The two rounds differ slightly (direct 105k → 103k), consistent with the established ±13% single-run
+  noise; never treat round-to-round deltas as optimization gains.
+
+### 8.4 Pitfall: `ENHANCE_YOUR_CALM` and the "200 with empty body"
+
+The first run produced 0.03%–0.09% of calls returning **HTTP 200 with an empty body and no trailer**; the
+gateway log showed `HTTP/2 error code 'ENHANCE_YOUR_CALM' (0xb)`. The cause was not the gateway: the stub
+read exactly one frame and then responded without draining the request stream to EOF. The proxy's
+cleanup `RST_STREAM` was counted by Kestrel as client cancellation; past its threshold Kestrel started
+rejecting new streams with `ENHANCE_YOUR_CALM`. The fix is explicit EOF-draining in the stub before
+replying. Worth recording separately: **a benchmark that treats "HTTP 200" as success would hide this
+entirely as high throughput**; only the "must carry grpc-status" assertion caught it.
+
+---
+
+## 9. Conclusions
 
 - The gateway's **fixed cost is ~1 ms P99**, not a throughput killer; in small-packet/high-rate workloads the
   governance pipeline — not YARP — is the limit.
@@ -483,6 +556,10 @@ Per-connection memory (fresh gateway process per group, connections paced at 5 m
 - **WebSocket is in the same league as plain HTTP**: RTT P99 2.19 ms versus 2.12 ms, 0.59 ms extra per
   message; upgrade handshakes reach 1,725 conn/s (P50 11.4 ms) and are the cost line for reconnect storms;
   each connection costs ~46 KB and 2 handles, so 10,000 connections ≈ 450 MB.
+- **gRPC needs no extra NuGet to be verified**: unary costs 34.9% of direct throughput and +0.557 ms per
+  RPC; one h2 connection carries 32 streams at 97.6% of the 32-connection rate; streaming and 1 MB
+  messages are not buffered; `grpc-status` and trailers-only errors pass through unchanged. The two
+  easy-to-miss settings are upstream `HttpRequest.Version=2` and ingress `Protocols=Http2`.
 
 ---
 

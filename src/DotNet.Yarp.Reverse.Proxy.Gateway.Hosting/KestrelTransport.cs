@@ -51,6 +51,9 @@ public sealed class KestrelTransportPlan
             if (endpoint.Port is < 1 or > 65535)
                 throw new InvalidOperationException($"TLS 端点 '{label}' 配置错误：端口 {endpoint.Port} 超出 1-65535。");
 
+            if (!TlsConfigValidator.TryMapProtocols(endpoint.Protocols, out var protocols, out var protocolError))
+                throw new InvalidOperationException($"TLS 端点 '{label}' 配置错误：{protocolError}");
+
             // 证书为空 = 该端点只监听 HTTP（常见于 443 由前置 LB 终止、网关只听 80 的部署）。
             X509Certificate2? cert = null;
             if (endpoint.Certificate is { IsEmpty: false })
@@ -70,7 +73,7 @@ public sealed class KestrelTransportPlan
             if (sni.Count > 0 && cert is null)
                 throw new InvalidOperationException($"TLS 端点 '{label}'：配置了 Sni 但没有默认 Certificate，未命中的主机名会握手失败。");
 
-            var plan = new KestrelEndpointPlan(label, ip, endpoint.Port, cert, sni);
+            var plan = new KestrelEndpointPlan(label, ip, endpoint.Port, cert, sni, protocols);
             plans.Add(plan);
             log?.Invoke("监听端点已配置：" + plan.Describe());
         }
@@ -86,22 +89,32 @@ public sealed class KestrelTransportPlan
             var cert = endpoint.Certificate;
             if (cert is null)
             {
-                kestrel.Listen(endpoint.Address, endpoint.Port); // 纯 HTTP 端点
+                // 纯 HTTP 端点。Protocols 只在显式配置时才写：Kestrel 把 HttpProtocols.None
+                // 解释为"沿用全局设置"，与"这一项不配"语义一致，所以不动它。
+                if (endpoint.Protocols == HttpProtocols.None)
+                    kestrel.Listen(endpoint.Address, endpoint.Port);
+                else
+                    kestrel.Listen(endpoint.Address, endpoint.Port, listen => listen.Protocols = endpoint.Protocols);
                 continue;
             }
 
-            kestrel.Listen(endpoint.Address, endpoint.Port, listen => listen.UseHttps(https =>
+            kestrel.Listen(endpoint.Address, endpoint.Port, listen =>
             {
-                https.ServerCertificate = cert;
-                if (endpoint.Sni.Count > 0)
+                if (endpoint.Protocols != HttpProtocols.None) listen.Protocols = endpoint.Protocols;
+
+                listen.UseHttps(https =>
                 {
-                    // SNI：按握手时的主机名选证书，等价 nginx 的多 server_name + ssl_certificate。
-                    // 未命中回退到默认证书，保证"没列出来的域名"仍有确定的证书，而不是握手直接失败。
-                    var sni = endpoint.Sni;
-                    https.ServerCertificateSelector = (_, serverName) =>
-                        serverName is not null && sni.TryGetValue(serverName, out var selected) ? selected : cert;
-                }
-            }));
+                    https.ServerCertificate = cert;
+                    if (endpoint.Sni.Count > 0)
+                    {
+                        // SNI：按握手时的主机名选证书，等价 nginx 的多 server_name + ssl_certificate。
+                        // 未命中回退到默认证书，保证"没列出来的域名"仍有确定的证书，而不是握手直接失败。
+                        var sni = endpoint.Sni;
+                        https.ServerCertificateSelector = (_, serverName) =>
+                            serverName is not null && sni.TryGetValue(serverName, out var selected) ? selected : cert;
+                    }
+                });
+            });
         }
     }
 }
@@ -114,18 +127,23 @@ public sealed class KestrelEndpointPlan
         IPAddress address,
         int port,
         X509Certificate2? certificate,
-        IReadOnlyDictionary<string, X509Certificate2> sni)
+        IReadOnlyDictionary<string, X509Certificate2> sni,
+        HttpProtocols protocols)
     {
         Name = name;
         Address = address;
         Port = port;
         Certificate = certificate;
         Sni = sni;
+        Protocols = protocols;
     }
 
     public string Name { get; }
     public IPAddress Address { get; }
     public int Port { get; }
+
+    /// <summary>该端点允许的协议；<see cref="HttpProtocols.None"/> 表示沿用 Kestrel 默认。</summary>
+    public HttpProtocols Protocols { get; }
 
     /// <summary>默认证书；null 表示该端点是 HTTP。</summary>
     public X509Certificate2? Certificate { get; }
@@ -142,8 +160,8 @@ public sealed class KestrelEndpointPlan
     public string Describe()
     {
         var text = $"{Url} ({Name})";
-        if (Certificate is null) return text + " — 纯 HTTP";
-        text += " — " + CertificateResolver.Describe(Certificate);
+        if (Certificate is null) text += " — 纯 HTTP"; else text += " — " + CertificateResolver.Describe(Certificate);
+        if (Protocols != HttpProtocols.None) text += $"，协议 {Protocols}";
         if (Sni.Count > 0) text += $"，SNI {Sni.Count} 个：" + String.Join(", ", Sni.Keys);
         return text;
     }

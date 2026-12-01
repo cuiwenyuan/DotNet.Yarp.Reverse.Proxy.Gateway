@@ -8,6 +8,7 @@ using DotNet.Yarp.Reverse.Proxy.Gateway.Core;
 using DotNet.Yarp.Reverse.Proxy.Gateway.Core.Logging;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Http.Features;
+using Microsoft.AspNetCore.Server.Kestrel.Core;
 using Microsoft.Extensions.Logging;
 using MsLogLevel = Microsoft.Extensions.Logging.LogLevel;
 
@@ -68,6 +69,7 @@ internal static class Program
         await Run("重试：可重试状态码仍会换节点重放", TestRetryReplaysRetryableStatus);
         await Run("指标：状态码数组分桶计数与越界归入 other", TestMetricsStatusCodeBuckets);
         await Run("限流：按 IPAddress 分桶（不依赖字符串键）", TestRateLimitIpAddressBuckets);
+        await Run("端点协议校验：h2c 需显式 Http2，非法值启动前失败", TestEndpointProtocols);
 
         Console.WriteLine();
         Console.WriteLine($"Tests: {_passed + _failed}, Passed: {_passed}, Failed: {_failed}");
@@ -949,6 +951,59 @@ internal static class Program
         Check(!TlsConfigValidator.Validate(sniWithoutDefault, null, false, out var e5, out _), "SNI 缺少默认证书必须失败");
         Check(e5!.Contains("default Certificate is empty", StringComparison.OrdinalIgnoreCase),
             "错误应指出缺默认证书，实际：" + e5);
+
+        return Task.CompletedTask;
+    }
+
+    /// <summary>
+    /// 明文端点的 HTTP/2 必须显式开启（h2c prior knowledge）：默认 Http1AndHttp2
+    /// 没有 TLS/ALPN 可以协商，实际只有 HTTP/1.1，gRPC 会连不上。这里把映射与
+    /// 配置闸门钉死：写错值要在启动前失败，不能变成"端口在听、gRPC 全断"。
+    /// </summary>
+    private static Task TestEndpointProtocols()
+    {
+        Check(TlsConfigValidator.TryMapProtocols(null, out var unset, out _)
+              && unset == HttpProtocols.None, "留空必须沿用 Kestrel 默认（None）");
+        Check(TlsConfigValidator.TryMapProtocols("  ", out var blank, out _)
+              && blank == HttpProtocols.None, "空白同样视为不配置");
+        Check(TlsConfigValidator.TryMapProtocols("Http1", out var h1, out _) && h1 == HttpProtocols.Http1,
+            "Http1 映射");
+        Check(TlsConfigValidator.TryMapProtocols("http2", out var h2, out _) && h2 == HttpProtocols.Http2,
+            "大小写不敏感，http2 -> Http2（h2c）");
+        Check(TlsConfigValidator.TryMapProtocols("HTTP1ANDHTTP2", out var both, out _)
+              && both == HttpProtocols.Http1AndHttp2, "Http1AndHttp2 映射");
+        Check(!TlsConfigValidator.TryMapProtocols("Http3", out _, out var h3Error)
+              && h3Error!.Contains("not supported", StringComparison.OrdinalIgnoreCase),
+            "Http3 必须明确拒绝而不是静默忽略");
+
+        var h2c = new GatewayTlsOptions
+        {
+            Enabled = true,
+            Endpoints = new[] { new TlsEndpointOptions { Port = 8080, Protocols = "Http2" } }
+        };
+        Check(TlsConfigValidator.Validate(h2c, null, false, out var ok1, out var notes1),
+            "h2c 端点应通过校验：" + ok1);
+        Check(!notes1.Any(n => n.Contains("HTTP/1.1 only", StringComparison.OrdinalIgnoreCase)),
+            "显式 Http2 不该再提示只能 HTTP/1.1");
+
+        var plain = new GatewayTlsOptions
+        {
+            Enabled = true,
+            Endpoints = new[] { new TlsEndpointOptions { Port = 8081 } }
+        };
+        Check(TlsConfigValidator.Validate(plain, null, false, out _, out var notes2),
+            "默认明文端点仍合法（老部署不受影响）");
+        Check(notes2.Any(n => n.Contains("HTTP/1.1 only", StringComparison.OrdinalIgnoreCase)),
+            "默认明文端点必须提示 h2 需要 TLS 或显式 Http2");
+
+        var invalid = new GatewayTlsOptions
+        {
+            Enabled = true,
+            Endpoints = new[] { new TlsEndpointOptions { Port = 8080, Protocols = "h2" } }
+        };
+        Check(!TlsConfigValidator.Validate(invalid, null, false, out var badError, out _)
+              && badError!.Contains("Protocols", StringComparison.OrdinalIgnoreCase),
+            "非法协议名必须在启动前拦下，实际：" + badError);
 
         return Task.CompletedTask;
     }
