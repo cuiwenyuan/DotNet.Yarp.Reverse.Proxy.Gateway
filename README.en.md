@@ -307,7 +307,9 @@ DotNet.Yarp.Reverse.Proxy.Gateway/   # Repo root (local work dir may be named Do
 │   ├── soak.ps1                          # Soak test: samples memory/handles/bucket eviction
 │   ├── tls-benchmark.ps1                 # TLS / HTTP2 benchmark: self-signed cert, dual endpoints, CPU too
 │   ├── ws-benchmark.ps1                  # WebSocket benchmark: round-trip latency, handshake rate, per-connection memory
+│   ├── grpc-benchmark.ps1                # gRPC benchmark: hand-written stubs, real h2 trailers, status-source assertions
 │   ├── soak.appsettings.json             # Soak config (cache and per-IP buckets on, to force eviction)
+│   ├── grpc.appsettings.json             # gRPC config (8080 h2c + 8081 HTTP/1.1 dual endpoints)
 │   ├── echo_backend.py                   # Smoke backend (web cluster)
 │   ├── smoke_api_5101.py                 # Smoke backend (api cluster, retry-chain test)
 │   └── redir_backend.py                  # Smoke backend (Location-rewrite test)
@@ -492,7 +494,7 @@ Example:
 | `ConcurrencyLimit:MaxWaitMs` | `1000` | Max queue wait in ms; on timeout returns `StatusCode` |
 | `ConcurrencyLimit:StatusCode` | `503` | HTTP status on concurrency overflow (matches nginx `limit_conn` default), also writes `Retry-After: 1` and `X-Concurrency-Limit` headers |
 | `Tls:Enabled` | `false` | **Windows Service host only**: the process owns Kestrel binding (the IIS host ignores it — IIS terminates TLS); once enabled, `--urls`/`ASPNETCORE_URLS` are ignored. See the [deployment guide](docs/Windows-Service-Deployment.en.md#52-host-owned-tls-certificate-store-first-pfx-as-fallback) |
-| `Tls:Endpoints` | `[]` | Endpoint array: `Address`/`Port`/`Certificate` (store `Subject` or `Thumbprint` + `StoreName`/`StoreLocation`, pfx fallback) / `Sni` (multi-host on one port) |
+| `Tls:Endpoints` | `[]` | Endpoint array: `Address`/`Port`/`Certificate` (store `Subject` or `Thumbprint` + `StoreName`/`StoreLocation`, pfx fallback) / `Sni` (multi-host on one port) / `Protocols` (`Http1`/`Http2`/`Http1AndHttp2`; **a plaintext gRPC endpoint must set `Http2`** for h2c — Kestrel's default only speaks 1.1 on cleartext) |
 | `Shutdown:DrainSeconds` | `30` | Drain window on stop (seconds, 0–600): drives both `HostOptions.ShutdownTimeout` and `ServiceBase.StopWork`; long-lived connections (SSE/WebSocket) use it to finish |
 | `Compression:Enabled` | `true` | Enable response compression (equivalent to nginx `gzip`) |
 | `Compression:MinimumBodyBytes` | `1024` | Minimum body size to compress (nginx `gzip_min_length`); smaller responses pass through untouched; `0` disables the threshold |

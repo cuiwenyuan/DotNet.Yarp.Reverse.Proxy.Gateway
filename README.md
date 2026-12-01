@@ -287,7 +287,9 @@ DotNet.Yarp.Reverse.Proxy.Gateway/   # 仓库根（本地工作目录名可能�
 │   ├── soak.ps1                          # 长稳压测：内存/句柄/分桶回收采样（默认 45 分钟两阶段）
 │   ├── tls-benchmark.ps1                 # TLS / HTTP2 压测：自签证书 + 双端点，比明文/TLS/h2 与 CPU
 │   ├── ws-benchmark.ps1                  # WebSocket 压测：往返延迟、握手速率、每连接内存
+│   ├── grpc-benchmark.ps1                # gRPC 压测：手写 stub + 真 h2 trailer，断言状态码来源
 │   ├── soak.appsettings.json             # 长稳专用配置（打开缓存与限流分桶，逼出淘汰路径）
+│   ├── grpc.appsettings.json             # gRPC 专用配置（8080 h2c + 8081 HTTP/1.1 双端点）
 │   ├── echo_backend.py                   # 冒烟后端（web 集群）
 │   ├── smoke_api_5101.py                 # 冒烟后端（api 集群，重试链路验证）
 │   └── redir_backend.py                  # 冒烟后端（Location 改写验证）
@@ -472,7 +474,7 @@ DotNet.Yarp.Reverse.Proxy.Gateway/   # 仓库根（本地工作目录名可能�
 | `ConcurrencyLimit:MaxWaitMs` | `1000` | 排队模式最长等待毫秒数，超时返回 `StatusCode` |
 | `ConcurrencyLimit:StatusCode` | `503` | 并发超限时的 HTTP 状态码（对齐 nginx `limit_conn` 默认行为），并回写 `Retry-After: 1` 与 `X-Concurrency-Limit` 头 |
 | `Tls:Enabled` | `false` | **仅 Windows 服务宿主**：由本进程接管 Kestrel 监听（IIS 宿主忽略，TLS 由 IIS 终止）；启用后 `--urls`/`ASPNETCORE_URLS` 被忽略。详见[服务部署指南](docs/Windows-Service-Deployment.zh-CN.md#52-自管-tls证书存储优先pfx-兜底) |
-| `Tls:Endpoints` | `[]` | 监听端点数组：`Address`/`Port`/`Certificate`（存储 `Subject` 或 `Thumbprint` + `StoreName`/`StoreLocation`，pfx 兜底）/`Sni`（同端口多域名） |
+| `Tls:Endpoints` | `[]` | 监听端点数组：`Address`/`Port`/`Certificate`（存储 `Subject` 或 `Thumbprint` + `StoreName`/`StoreLocation`，pfx 兜底）/`Sni`（同端口多域名）/`Protocols`（`Http1`/`Http2`/`Http1AndHttp2`；**明文端点跑 gRPC 必须写 `Http2`** 即 h2c，Kestrel 默认在明文下只有 1.1） |
 | `Shutdown:DrainSeconds` | `30` | 停止时的连接排空窗口（秒，0–600）：同时驱动 `HostOptions.ShutdownTimeout` 与 `ServiceBase.StopWork`，长连接/SSE/WebSocket 靠它收尾 |
 | `Compression:Enabled` | `true` | 是否启用响应压缩（等价 nginx `gzip`） |
 | `Compression:MinimumBodyBytes` | `1024` | 最小压缩体积（等价 `gzip_min_length`）：小于该值的响应原样透传，避免"越压越大"；`0`=不设阈值 |
