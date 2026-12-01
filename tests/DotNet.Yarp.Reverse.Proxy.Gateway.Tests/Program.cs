@@ -59,6 +59,7 @@ internal static class Program
         await Run("压缩：已有编码/不可压 MIME/无正文状态码不接管", TestCompressionSkipsIneligible);
         await Run("压缩：阈值 0 恢复“一律压缩”语义", TestCompressionZeroThreshold);
         await Run("压缩：收尾全程异步写（同步写会丢 gzip 尾帧）", TestCompressionFinishesWithAsyncWrites);
+        await Run("升级请求：压缩/重试/日志都不接管响应体", TestUpgradeRequestsAreNotIntercepted);
         await Run("代理日志体记录默认关闭", TestProxyLoggingDefaults);
         await Run("日志适配器：XTrace -> ILoggerFactory（category/级别/异常）", TestLoggingAdapter);
         await Run("日志文件 provider：级别映射与 category 前缀", TestFileLoggerProvider);
@@ -1379,6 +1380,72 @@ internal static class Program
         Check(metrics.RenderPrometheus().Contains("gateway_ratelimit_buckets 2", StringComparison.Ordinal),
             "应输出 gateway_ratelimit_buckets 仪表");
         return Task.CompletedTask;
+    }
+
+    /// <summary>
+    /// WebSocket 升级请求（GET + Connection: Upgrade + Upgrade: websocket）在 101 之后响应体
+    /// 变成双向字节流，任何中间件用 MemoryStream/GZipStream 接管它都会让隧道立刻失效。
+    /// 单测里没有 IHttpWebSocketFeature，正好覆盖各中间件"按 Upgrade 头兜底"的分支。
+    /// </summary>
+    private static async Task TestUpgradeRequestsAreNotIntercepted()
+    {
+        static DefaultHttpContext NewUpgradeContext()
+        {
+            var context = NewContext("/api/ws");
+            context.Request.Headers["Connection"] = "Upgrade";
+            context.Request.Headers["Upgrade"] = "websocket";
+            return context;
+        }
+
+        var payload = new Byte[8192];
+
+        // 1) 压缩：阈值设成 1 字节，普通请求必然被接管；升级请求必须原样直通。
+        var compressedContext = NewUpgradeContext();
+        compressedContext.Response.ContentType = JsonContentType;
+        var compressStream = compressedContext.Response.Body;
+        var compression = new ThresholdResponseCompressionMiddleware(
+            c => c.Response.Body.WriteAsync(payload.AsMemory()).AsTask(),
+            new CompressionOptions { MinimumBodyBytes = 1 });
+        await compression.Invoke(compressedContext);
+        Check(ReferenceEquals(compressStream, compressedContext.Response.Body), "升级请求不应替换响应体（压缩会破坏双向流）");
+        Check(!compressedContext.Response.Headers.ContainsKey("Content-Encoding"), "升级请求不应被压缩");
+        Equal(payload.Length, (Int32)((MemoryStream)compressStream).Length, "升级响应的字节应原样落到目标流");
+
+        // 2) 重试：GET 本来是可重试方法，但升级请求不可重放（帧序列有状态），必须零缓冲直通。
+        var retrySink = new MemoryStream();
+        var retryContext = new DefaultHttpContext();
+        retryContext.Features.Set<IHttpResponseBodyFeature>(new StreamResponseBodyFeature(retrySink));
+        retryContext.Request.Method = "GET";
+        retryContext.Request.Headers["Connection"] = "Upgrade";
+        retryContext.Request.Headers["Upgrade"] = "websocket";
+        retryContext.Response.StatusCode = StatusCodes.Status101SwitchingProtocols;
+        var retry = new RetryMiddleware(async c =>
+        {
+            await c.Response.Body.WriteAsync(payload.AsMemory());
+            await c.Response.Body.FlushAsync();
+        }, new RetryOptions { Enabled = true, MaxRetries = 3 });
+        await retry.Invoke(retryContext);
+        Equal(payload.Length, (Int32)retrySink.Length, "升级响应的字节应立刻到达目标流（不被重试缓冲）");
+
+        // 3) 日志：即便显式开启响应体记录，也不能接管升级请求的响应体。
+        try
+        {
+            NewLife.Log.XTrace.Log = NewLife.Log.Logger.Null;
+
+            var logContext = NewUpgradeContext();
+            logContext.Response.ContentType = JsonContentType;
+            var logStream = logContext.Response.Body;
+            var logging = new ProxyLoggingMiddleware(
+                c => c.Response.Body.WriteAsync(payload.AsMemory()).AsTask(),
+                new ProxyLoggingOptions { Enabled = true, LogRequestBody = true, LogResponseBody = true });
+            await logging.Invoke(logContext);
+            Check(ReferenceEquals(logStream, logContext.Response.Body), "日志不应为升级请求接管响应体");
+            Equal(payload.Length, (Int32)((MemoryStream)logStream).Length, "升级响应的字节应原样透传");
+        }
+        finally
+        {
+            NewLife.Log.XTrace.Log = NewLife.Log.Logger.Null;
+        }
     }
 
     private static Task TestProxyLoggingDefaults()    {

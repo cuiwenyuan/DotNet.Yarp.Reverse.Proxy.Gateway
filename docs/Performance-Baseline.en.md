@@ -392,7 +392,74 @@ even rounds reversed.
 
 ---
 
-## 7. Conclusions
+## 7. WebSocket: bidirectional long-lived connections (2026-12-01)
+
+Script: `scripts/ws-benchmark.ps1`. SSE only proved "server pushes one way", while WebSocket uses the
+HTTP/1.1 upgrade path (`GET` + `Upgrade: websocket` + `101 Switching Protocols`); after the 101 the
+response body becomes a bidirectional byte stream. That is a different code path from a normal request and
+byte-stream benchmarks cannot reach it. The backend gained a `/ws` echo endpoint (echo whatever arrives,
+parse nothing) and the client gained `--mode ws`.
+
+### 7.1 Results
+
+16 logical cores / 64-byte text frames / 15 s per group / 2 rounds, first round dropped, even rounds reversed.
+
+| Scenario | Connections | msg/s | RTT P50 ms | RTT P99 ms | Handshakes/s | Handshake P50 ms | Gateway CPU |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Direct backend | 32 | 59,423 | 0.51 | 1.32 | — | — | — |
+| Gateway | 32 | 27,965 | 1.09 | 2.19 | — | — | 21.0% |
+| Gateway (reconnect per message) | 32 | — | 2.51 | 7.07 | **1,725** | 11.4 | 21.5% |
+| Direct backend | 256 | 63,186 | 3.92 | 8.75 | — | — | — |
+| Gateway | 256 | 32,453 | 7.60 | 13.87 | — | — | 22.1% |
+
+Per-connection memory (fresh gateway process per group, connections paced at 5 msg/s):
+
+| Connections | msg/s | Gateway peak memory | Peak handles |
+| --- | --- | --- | --- |
+| 32 | 149 | 93.0 MB | 909 |
+| 1,000 | 4,245 | 136.3 MB | 2,862 |
+
+### 7.2 Four conclusions
+
+1. **The upgrade path works unchanged behind the gateway**: RTT P99 is 2.19 ms versus 2.12 ms for plain
+   HTTP — same order, so the gateway adds no queueing to bidirectional frames. Each message costs
+   **0.59 ms** extra (P50 0.51 → 1.09), the same order as the fixed cost of an HTTP request.
+2. **A handshake costs an order of magnitude more than a message**: 1,725 conn/s at P50 11.4 ms. That is
+   inevitable (TCP connect + HTTP upgrade + 101 response + two WebSocket state machines on both sides),
+   but it is the cost line for a chat-style **reconnect storm** — network flaps, server restarts and
+   clients coming online in bulk all hit this path.
+3. **About 46 KB and 2 handles per connection**: 1,000 long-lived connections cost ~43 MB of peak memory
+   and 1,953 extra handles. Extrapolating, 10,000 connections ≈ 450 MB — the first real number for
+   sizing a machine.
+4. **The gateway is not the bottleneck; the harness saturates first**: at 256 connections even the direct
+   run only reaches 63,186 msg/s (59,423 at 32 connections), an order of magnitude below the theoretical
+   connections / RTT ≈ 250k, which means one client process plus one backend process hit the ceiling first.
+   So these figures are **ratios (gateway ≈ 47–51% of direct)**, not an absolute ceiling; measuring that
+   requires multiple client processes or heavier payloads. Reading "32k at 256 connections" as the
+   gateway's limit would be wrong.
+
+### 7.3 Three observability traps
+
+1. **A non-stripped route prefix returns 404 and looks like "the gateway does not support WebSocket".**
+   The benchmark `bench.appsettings.json` deliberately does not apply `PathRemovePrefix` on `api-route`
+   (the backend's own endpoints carry the `/api` prefix), so the gateway forwards `/api/ws` while the
+   backend only serves `/ws`. The tell is the YARP `Proxying to http://...` log line — read it instead of
+   guessing from the 404.
+2. **Peak working set is a high-water mark, not current usage.** The first version measured 32 and 400
+   connections on the same gateway process and read 139 MB both times, producing an absurd
+   "−0.4 KB per connection". Each group needs **a fresh gateway process**.
+3. **At full speed, memory is dominated by in-flight buffers.** 200 unpaced connections gave
+   247 KB/connection; paced at 5 msg/s the same shape gives 46 KB. The former measures buffers, the latter
+   measures connection state. Pacing is mandatory when measuring per-connection cost.
+
+> One thing worth recording: the gateway **proxies WebSocket without an explicit `UseWebSockets()`**
+> (YARP's `MapReverseProxy` handles the upgrade internally). The real risk is not a missing middleware but
+> **some middleware taking over the response body after the 101** — compression, retry and body logging all
+> do exactly that. A test now pins that contract (see the test gate, 43 cases).
+
+---
+
+## 8. Conclusions
 
 - The gateway's **fixed cost is ~1 ms P99**, not a throughput killer; in small-packet/high-rate workloads the
   governance pipeline — not YARP — is the limit.
@@ -413,6 +480,9 @@ even rounds reversed.
 - **TLS costs only 12.3%** (37.4k → 32.8k) with CPU essentially unchanged, and HTTP/2 wins it back to
   98.5%; single-connection multiplexing carries 32 concurrent streams, so connection count is no longer
   a throughput precondition. Handshake rate, not encryption, is what deserves attention.
+- **WebSocket is in the same league as plain HTTP**: RTT P99 2.19 ms versus 2.12 ms, 0.59 ms extra per
+  message; upgrade handshakes reach 1,725 conn/s (P50 11.4 ms) and are the cost line for reconnect storms;
+  each connection costs ~46 KB and 2 handles, so 10,000 connections ≈ 450 MB.
 
 ---
 

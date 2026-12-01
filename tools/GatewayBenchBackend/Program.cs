@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.Net.WebSockets;
 using System.Text;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
@@ -15,6 +16,7 @@ using Microsoft.Extensions.Logging;
 //   1) /api/echo   —— 小 JSON（约 60 字节，低于压缩阈值），代表典型 API 调用
 //   2) /api/file   —— 大响应（默认 1MB，可由 bytes 指定），代表文件下载
 //   3) /api/stream —— SSE 长连接（间隔可控的事件流），代表推送/长连接场景
+//   4) /ws         —— WebSocket 回声，代表双向长连接（聊天/协作/实时推送）
 // 另外 /health 供网关主动健康检查与编排脚本探活。
 //
 // 用法：dotnet run --project tools/GatewayBenchBackend -c Release -- --port 5101
@@ -90,6 +92,59 @@ app.MapGet("/api/stream", async (HttpContext ctx) =>
         // 客户端主动断开是长连接场景的常态，不算错误。
     }
 });
+
+// 场景四：WebSocket 回声。收到什么原样回什么，不解析内容——
+// 压测要的是"网关转发双向帧"的开销，不是后端的业务逻辑。
+// KeepAliveInterval 设为 0：默认 2 分钟一次 ping 会在长稳里引入与业务无关的帧。
+app.UseWebSockets(new WebSocketOptions { KeepAliveInterval = TimeSpan.Zero });
+
+static async Task EchoAsync(HttpContext ctx)
+{
+    if (!ctx.WebSockets.IsWebSocketRequest)
+    {
+        ctx.Response.StatusCode = StatusCodes.Status400BadRequest;
+        ctx.Response.ContentType = "text/plain";
+        await ctx.Response.WriteAsync("websocket upgrade required");
+        return;
+    }
+
+    using var socket = await ctx.WebSockets.AcceptWebSocketAsync();
+    var buffer = new Byte[16 * 1024];
+    var aborted = ctx.RequestAborted;
+
+    try
+    {
+        while (!aborted.IsCancellationRequested && socket.State == WebSocketState.Open)
+        {
+            var received = await socket.ReceiveAsync(new ArraySegment<Byte>(buffer), aborted);
+            if (received.MessageType == WebSocketMessageType.Close)
+            {
+                await socket.CloseAsync(WebSocketCloseStatus.NormalClosure, null, aborted);
+                break;
+            }
+
+            // 逐帧回显：endOfMessage 标志一并透传，所以分片消息也能被原样还原。
+            await socket.SendAsync(
+                new ArraySegment<Byte>(buffer, 0, received.Count),
+                received.MessageType,
+                received.EndOfMessage,
+                aborted);
+        }
+    }
+    catch (OperationCanceledException)
+    {
+        // 客户端断开是长连接场景的常态。
+    }
+    catch (WebSocketException)
+    {
+        // 对端强行断开（RST / 未完成关闭握手）同样不计为后端故障。
+    }
+}
+
+app.Map("/ws", EchoAsync);
+// 同一端点的第二个入口：压测用的 bench.appsettings.json 里 api-route 刻意不做
+// PathRemovePrefix（后端其余端点本身就带 /api 前缀），所以经网关访问的路径是 /api/ws。
+app.Map("/api/ws", EchoAsync);
 
 app.Run();
 
