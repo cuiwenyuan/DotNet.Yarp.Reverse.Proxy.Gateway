@@ -160,19 +160,69 @@ Regression tests are part of the gate (`重试：200 响应边写边到达` / `�
 
 ---
 
-## 4. Next (P2, after the baseline)
+## 4. P2: per-request allocation hot spots (first batch measured)
 
-The baseline is what makes P2 possible: "it feels slow" can now become "this module costs X%". Candidates by suspicion:
+### 4.1 Method
+
+One module at a time, everything else untouched, A/B alternating for two rounds. Scenario is the small JSON
+endpoint (52 B, concurrency 32, 15 s): small hot requests amplify "a little allocation per request" best,
+while large-file scenarios hide it behind bandwidth.
+
+### 4.2 First candidate: `ProxyLogging`
+
+| Group | Configuration | Throughput (req/s) | P99 (ms) |
+| --- | --- | --- | --- |
+| A | `ProxyLogging.Enabled=true` + `LogLevel=Information` | 32,960 / 29,808 / 31,937 | 2.42 / 2.52 / 2.43 |
+| B | `ProxyLogging.Enabled=false` | 37,968 / 38,642 / 36,719 | 2.11 / 2.07 / 2.20 |
+| C | after the fix: `Enabled=true` + `LogLevel=Warning` | 36,491 / 39,357 | 2.17 / 2.07 |
+
+- **A vs B: ~20% throughput, 0.3 ms P99.** Measured with metadata-only logging (bodies off), so the cost is
+  not body copying — it is "build a full line per request and write it out".
+- **1 MB file scenario differs by 1% (1570 vs 1585 req/s)**, within noise: at that size the bottleneck is
+  memory copy and socket writes. This hot spot only affects small-packet/high-rate traffic.
+
+### 4.3 Root cause: the configured level was never applied
+
+Two findings, both "config looks right, behaviour is not":
+
+1. **NewLife's `XTrace` does not read `Microsoft.Extensions.Logging` configuration.** Writing
+   `Logging:LogLevel:Default=Warning` had **no effect** on the gateway's own logs (ProxyLogging /
+   NginxAccessLog); they kept emitting at Info. So the Warning setting was purely decorative.
+2. **Those logs go to `TextFileLog`, not the console** — under `<app dir>/gatewayLog/`, rolling every 10 MB.
+   Benchmarking produced **873 MB across 88 shards with no total cap**. At 1000 req/s that is tens of
+   millions of lines per day: a disk-filling design.
+
+So the 20% bought one string concatenation plus one file write per request.
+
+### 4.4 The fix
+
+No feature changes, no turning logging off — just make configuration effective and stop doing useless work:
+
+| Change | Detail |
+| --- | --- |
+| Sync level at startup | `Logging:LogLevel:Default` → `XTrace.Log.Level` (all of Trace/Debug/Information/Warning/Error/Critical/None); unknown values leave it unchanged |
+| Zero-cost short circuit | `Invoke` first asks "will Info actually be emitted?" If not, pass through: no `Stopwatch`, no string building, no touching the response stream |
+| Allocation-free timing | `Stopwatch.StartNew()` (one object per request) → `Stopwatch.GetTimestamp()` delta |
+| Drop the double prefix | `EmitLog` already writes `[req=xxx]`; `GatewayLogger.Info` added it again — write to `XTrace` directly |
+| `StringBuilder` pre-sizing | default capacity 16 resized 4–5 times; start at 256 |
+
+After the fix group C matches group B (39,357 vs 38,642): **"ProxyLogging on at Warning level" now costs the
+same as turning it off**. Regression test: `代理日志：级别跨体系同步 + 被过滤时零成本透传`.
+
+> ⚠️ The default `LogLevel` is still `Information`: keep it for per-request detail (logs go to disk at Info),
+> or set `Logging:LogLevel:Default` to `Warning` and ProxyLogging becomes free automatically.
+> For long-term access logging prefer `Gateway:NginxAccessLog` (it has a `RetainedFiles` cap) over ProxyLogging.
+
+### 4.5 Remaining candidates (not yet measured)
 
 | Candidate | Symptom | How to verify |
 | --- | --- | --- |
-| `ProxyLoggingMiddleware` builds `StringBuilder`/URL strings per request | even metadata-only logging allocates strings 3× per request | disable `ProxyLogging.Enabled`, rerun |
 | `RateLimitMiddleware` builds an IP bucket key per request | per-IP bucketing means one `IPAddress.ToString()` per request | disable rate limiting, compare |
 | `NginxAccessLogMiddleware` computes local timezone offset per request | time formatting may run even when disabled | already off by default; confirm no residue |
 | `GatewayMetrics` status-code dictionary write | one dictionary lookup + counter increment per request | `Metrics.Enabled=false` |
 | `SecurityHeadersMiddleware` 5 × `SetIfAbsent` per response | constant headers, could be pre-encoded | disable security headers |
 
-Method is fixed: **switch off one module at a time, run the same scenarios, record RPS and P99 deltas.**
+Same method: **switch off one module at a time, run the same scenarios, record RPS and P99 deltas.**
 No intuition-driven optimization, no structural changes outside the baseline.
 
 ---
@@ -185,6 +235,9 @@ No intuition-driven optimization, no structural changes outside the baseline.
   **compression threshold added**.
 - The biggest output of benchmarking was not the numbers but catching the **global buffering in the retry
   middleware**, which had broken streaming end to end.
+- The first P2 hot spot (`ProxyLogging`) is located and fixed: **the question was never whether to log, but
+  that the configured level was never heard by NewLife**. After the fix, "logging on at Warning" equals
+  "logging off" (≈39k req/s), 20% faster than before.
 - These numbers are the regression baseline for any future performance work.
 
 ---

@@ -95,7 +95,7 @@ From PoC measurements; see [assessment section 7](Windows-Service-NewLifeAgent-A
 
 ---
 
-## 2. Performance baseline (P0/P1 done 2026-12-01)
+## 2. Performance baseline (P0/P1 done 2026-12-01, P2 batch 1 landed)
 
 See [Performance Baseline and P0 Optimizations](Performance-Baseline.en.md).
 
@@ -104,7 +104,8 @@ See [Performance Baseline and P0 Optimizations](Performance-Baseline.en.md).
 | **P0 default fixes** | (1) `ProxyLogging.LogRequestBody/LogResponseBody` now default to `false`; (2) new `Gateway:Compression` (`MinimumBodyBytes`, etc.) backed by `ThresholdResponseCompressionMiddleware` replacing framework compression | body logging off: **+10% RPS**; compression threshold saves 3% useless wire bytes |
 | **P1 baseline** | New `tools/GatewayBenchBackend` + `tools/GatewayBench` (zero NuGet) + `scripts/benchmark.ps1`; three scenarios (small JSON / 1 MB file / SSE) × direct vs through gateway | Baseline table captured; gateway fixed cost ≈ **1 ms P99** |
 | **P1 by-product (severe)** | Benchmarking revealed `RetryMiddleware` buffered the **entire response body for every GET**, making SSE TTFB equal to the whole stream (1,526 ms) | Changed to "retryable status codes only + ≤64 KB prefix": small JSON **+24%**, 1 MB file **+130%**, SSE TTFB **1.49 ms** |
-| **P2 next** | Per-request allocation hotspots (ProxyLogging strings, rate-limit IP key, metrics dictionary, security headers) | Method fixed: disable one module at a time, rerun the same scenarios |
+| **P2 batch 1 (ProxyLogging) 2026-12-01** | Measured the cost of disabling it: **+20% RPS, P99 −0.3 ms**. Root cause was not "should we log" but that NewLife `XTrace` **ignores `Logging:LogLevel`** (Warning still emitted everything, to `TextFileLog` on disk) | Level sync + zero-cost short circuit + allocation-free timing + no double prefix: after the fix "on at Warning" matches "off" (≈39k req/s) |
+| **P2 remaining** | Rate-limit IP key, metrics dictionary, security headers, access-log timezone | Same method: disable one module at a time, rerun the same scenarios |
 
 ## 3. Under evaluation
 

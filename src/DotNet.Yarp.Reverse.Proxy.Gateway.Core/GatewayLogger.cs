@@ -27,4 +27,50 @@ public static class GatewayLogger
         else
             XTrace.WriteException(ex);
     }
+
+    /// <summary>
+    /// 把标准 <c>Logging:LogLevel:Default</c> 的级别同步到 NewLife 的 XTrace。
+    ///
+    /// 为什么必须显式同步：NewLife 的 <c>XTrace.Log</c> 是自带的日志体系，**不读**
+    /// Microsoft.Extensions.Logging 的配置。历史上 appsettings.json 里把级别写成 Warning
+    /// 对网关自己写的日志（ProxyLogging / NginxAccessLog 等）完全无效——日志照常按 Info 输出，
+    /// 压测中表现为"每请求白白拼一整行字符串再写出去"，约占 15% 吞吐。
+    /// 同步之后，"文档里写的日志级别"与"实际行为"才一致。
+    /// </summary>
+    /// <param name="level">.NET 的 LogLevel 名称（Trace/Debug/Information/Warning/Error/Critical/None），大小写不敏感。</param>
+    /// <returns>实际生效的 NewLife 级别；无法识别时返回 null（保持原级别不变）。</returns>
+    public static LogLevel? ApplyLevel(string? level)
+    {
+        var log = XTrace.Log;
+        if (log is null || String.IsNullOrWhiteSpace(level)) return null;
+
+        NewLife.Log.LogLevel target;
+        switch (level.Trim().ToLowerInvariant())
+        {
+            case "trace":
+            case "all":
+                target = NewLife.Log.LogLevel.All; break;
+            case "debug":
+                target = NewLife.Log.LogLevel.Debug; break;
+            case "information":
+            case "info":
+                target = NewLife.Log.LogLevel.Info; break;
+            case "warning":
+            case "warn":
+                target = NewLife.Log.LogLevel.Warn; break;
+            case "error":
+                target = NewLife.Log.LogLevel.Error; break;
+            case "critical":
+            case "fatal":
+                target = NewLife.Log.LogLevel.Fatal; break;
+            case "none":
+            case "off":
+                target = NewLife.Log.LogLevel.Off; break;
+            default:
+                return null;
+        }
+
+        log.Level = target;
+        return target;
+    }
 }

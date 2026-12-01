@@ -37,6 +37,13 @@ public static class GatewayHostFactory
     {
         var builder = WebApplication.CreateBuilder(options);
 
+        // (0) 日志级别对齐：NewLife 的 XTrace 不读 Microsoft.Extensions.Logging 的配置，
+        //     不同步就会出现"配置写了 Warning，网关自己写的日志仍按 Info 全量输出"
+        //     （ProxyLogging 每请求拼一整行再写掉，压测约 15% 吞吐）。必须早于任何日志调用。
+        var logLevel = GatewayLogger.ApplyLevel(builder.Configuration["Logging:LogLevel:Default"]);
+        if (logLevel is not null)
+            StartupLog.Write($"日志级别已同步到 NewLife XTrace：{logLevel}（来源 Logging:LogLevel:Default）");
+
         // (1) YARP 反向代理核心：从 appsettings.json 的 "ReverseProxy" 节点加载路由与集群。
         //     LoadFromConfig 借助 IConfiguration 的 reloadOnChange，修改 appsettings.json 后无需重启即可热加载（等价 nginx -s reload）。
         //     自定义负载策略 Weighted（按 Metadata.Weight 加权随机）也在此时注册进 DI，YARP 按名自动选用。

@@ -442,7 +442,7 @@ DotNet.Yarp.Reverse.Proxy.Gateway/   # 仓库根（本地工作目录名可能�
 | `LocationRewrite:Enabled` | `true` | 是否改写重定向 Location |
 | `LocationRewrite:UseRequestHostAsPublic` | `true` | 用请求自身 `scheme://host` 替换后端绝对 Location（等价 `proxy_redirect default`） |
 | `LocationRewrite:Rules` | `[]` | 显式前缀替换规则（Match → Replace） |
-| `ProxyLogging:Enabled` | `true` | 是否记录代理详情日志 |
+| `ProxyLogging:Enabled` | `true` | 是否记录代理详情日志。**受 `Logging:LogLevel:Default` 控制**：级别高于 `Information`（如 `Warning`）时自动零成本跳过（不拼串、不写盘）；启动时会把该级别同步给 NewLife `XTrace` |
 | `ProxyLogging:MaxBodyBytes` | `65536` | 请求/响应体读取上限（字节），超出截断 |
 | `ProxyLogging:LogRequestHeaders` | `false` | 是否记录请求头 |
 | `ProxyLogging:LogRequestBody` | `false` | 是否记录请求体（默认关：每请求一次全量拷贝 + 敏感字段落盘） |
@@ -476,6 +476,8 @@ DotNet.Yarp.Reverse.Proxy.Gateway/   # 仓库根（本地工作目录名可能�
 | `Compression:EnableForHttps` | `true` | HTTPS 下是否也压缩（框架默认 `false`，这里默认 `true` 保持行为一致） |
 
 **运行期鲁棒性**：默认信任本机 `127.0.0.1` / `::1` 的 `X-Forwarded-*`，使 IIS ANCM 后的 IP 黑白名单与 per-IP 限流能还原真实客户端；未处理异常统一记录并返回 JSON 500（响应已开始时不改写）；ResponseCache 对已知超过 8MB 的响应不做全量缓冲，缓存元数据与响应体存于同一条目并在满额时回收过期项；**Retry 只对可重试状态码缓冲 ≤64KB 前缀**（200 响应零拷贝直通），SSE / 大文件 / 分块推送保持流式。
+
+**日志落盘位置**：NewLife `XTrace` 默认是 `TextFileLog`，写在 `<程序目录>/gatewayLog/` 下（10MB 一片滚动，**没有总量上限**）。小包高频场景下每请求一行，量会很大——长期运行建议把 `Logging:LogLevel:Default` 设为 `Warning`（此时 ProxyLogging 自动零成本，压测差距约 20%），需要访问日志则用带 `RetainedFiles` 上限的 `Gateway:NginxAccessLog`。
 
 #### 治理指标（`/metrics`）
 

@@ -57,6 +57,7 @@ internal static class Program
         await Run("压缩：阈值 0 恢复“一律压缩”语义", TestCompressionZeroThreshold);
         await Run("压缩：收尾全程异步写（同步写会丢 gzip 尾帧）", TestCompressionFinishesWithAsyncWrites);
         await Run("代理日志体记录默认关闭", TestProxyLoggingDefaults);
+        await Run("代理日志：级别跨体系同步 + 被过滤时零成本透传", TestProxyLoggingLevelShortCircuit);
         await Run("重试：200 响应边写边到达（不做整段缓冲）", TestRetryStreamsSuccessResponse);
         await Run("重试：可重试状态码仍会换节点重放", TestRetryReplaysRetryableStatus);
 
@@ -1309,6 +1310,53 @@ internal static class Program
         Check(!options.LogRequestHeaders, "请求头日志必须默认关闭");
         Equal(true, options.Enabled, "代理日志本身仍应默认开启（只记元数据）");
         return Task.CompletedTask;
+    }
+
+    /// <summary>
+    /// 回归：NewLife 的 XTrace 不读 Microsoft.Extensions.Logging 的配置，若不同步就会出现
+    /// "appsettings 写 Warning、网关仍每请求拼一整行 Info 再丢弃"（实测约 20% 吞吐差）。
+    /// 同时验证被过滤时中间件走零成本短路，且不破坏下游链路。
+    /// </summary>
+    private static async Task TestProxyLoggingLevelShortCircuit()
+    {
+        var original = NewLife.Log.XTrace.Log?.Level;
+        try
+        {
+            // 1) 级别映射：.NET 的 LogLevel 名称 -> NewLife 级别
+            Equal(NewLife.Log.LogLevel.Warn, GatewayLogger.ApplyLevel("Warning"), "Warning 应映射为 Warn");
+            Equal(NewLife.Log.LogLevel.Warn, GatewayLogger.ApplyLevel("warning"), "大小写不应影响映射");
+            Equal(NewLife.Log.LogLevel.Off, GatewayLogger.ApplyLevel("None"), "None 应映射为 Off");
+            Equal(NewLife.Log.LogLevel.Info, GatewayLogger.ApplyLevel("Information"), "Information 应映射为 Info");
+            Equal(NewLife.Log.LogLevel.Fatal, GatewayLogger.ApplyLevel("critical"), "Critical 应映射为 Fatal");
+
+            // 非法级别必须"原样不动"：先把级别摆到 Info，再喂一个无法识别的值
+            GatewayLogger.ApplyLevel("Information");
+            Check(GatewayLogger.ApplyLevel("verbose") is null, "无法识别的级别应返回 null");
+            Equal(NewLife.Log.LogLevel.Info, NewLife.Log.XTrace.Log!.Level, "无法识别时不应改动当前级别");
+
+            // 2) 短路判定本身：Info 被过滤时必须判定为"不记录"
+            var probe = typeof(ProxyLoggingMiddleware)
+                .GetMethod("IsInfoEnabled", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!;
+            GatewayLogger.ApplyLevel("Warning");
+            Equal(false, (bool)probe.Invoke(null, null)!, "Warning 级别下不应认为 Info 会输出");
+            GatewayLogger.ApplyLevel("Information");
+            Equal(true, (bool)probe.Invoke(null, null)!, "Information 级别下应认为 Info 会输出");
+
+            // 3) 短路路径仍然是完整的透传：调用下游、不接管响应流
+            GatewayLogger.ApplyLevel("Warning");
+            var nextCalled = 0;
+            var middleware = new ProxyLoggingMiddleware(_ => { nextCalled++; return Task.CompletedTask; },
+                new ProxyLoggingOptions { Enabled = true });
+            var context = new DefaultHttpContext();
+            var body = context.Response.Body;
+            await middleware.Invoke(context);
+            Equal(1, nextCalled, "短路也必须调用下游");
+            Equal(body, context.Response.Body, "短路不应接管响应流");
+        }
+        finally
+        {
+            if (original.HasValue) NewLife.Log.XTrace.Log!.Level = original.Value;
+        }
     }
 
     // ------------------------------------------------------------------ 小工具

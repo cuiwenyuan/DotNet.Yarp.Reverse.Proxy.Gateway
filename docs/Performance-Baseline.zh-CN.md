@@ -155,19 +155,68 @@ SSE 那一行是最要命的：首包等于整条流的时长，意味着**网�
 
 ---
 
-## 4. 下一步（P2，等基线再动）
+## 4. P2：每请求分配热点（第一批已实测）
 
-基线已经建立，P2 才有意义——现在可以把"感觉慢"换成"哪个模块慢"。候选按可疑度排序：
+### 4.1 方法
+
+固定为"一次只动一个模块，其余配置完全不动，A/B 交替跑两轮"，场景用小 JSON（52B，并发 32，15s）——
+小包高频最能放大"每请求一点分配"的成本，大文件场景会被带宽掩盖。
+
+### 4.2 第一个候选：`ProxyLogging`
+
+| 组 | 配置 | 吞吐（req/s） | P99（ms） |
+| --- | --- | --- | --- |
+| A | `ProxyLogging.Enabled=true` + `LogLevel=Information` | 32,960 / 29,808 / 31,937 | 2.42 / 2.52 / 2.43 |
+| B | `ProxyLogging.Enabled=false` | 37,968 / 38,642 / 36,719 | 2.11 / 2.07 / 2.20 |
+| C | 修复后：`Enabled=true` + `LogLevel=Warning` | 36,491 / 39,357 | 2.17 / 2.07 |
+
+- **A vs B：吞吐差约 20%，P99 差 0.3 ms。**这是"只记元数据、不记体"的前提下测出来的，
+  说明成本不在体拷贝，而在"每请求拼一整行再写出去"。
+- **1MB 文件场景两者差 1%（1570 vs 1585 req/s）**，在噪声内——大流量下瓶颈是内存拷贝与 socket 写，
+  日志成本被掩盖。所以这条只影响小包高频场景。
+
+### 4.3 根因：配置写了级别，日志根本没听
+
+排查时发现两件事，都是"配置对了但行为不对"：
+
+1. **NewLife 的 `XTrace` 不读 `Microsoft.Extensions.Logging` 的配置。**
+   `appsettings.json` 里写 `Logging:LogLevel:Default=Warning`，对网关自己写的日志（ProxyLogging /
+   NginxAccessLog）**完全无效**，它们照旧按 Info 输出。于是"我已经配了 Warning"只是心理安慰。
+2. **日志实际落到 `TextFileLog`，不是控制台。**日志写在 `<程序目录>/gatewayLog/` 下，10MB 一片滚动。
+   压测期间生成了 **873 MB / 88 个分片**，且没有总量上限。生产上按 1000 req/s 估算，
+   每天就是千万级行——这是会打满磁盘的那种设计。
+
+也就是说：20% 的吞吐换来的，是每请求一次字符串拼接 + 一次文件写入。
+
+### 4.4 修复
+
+不改功能、不关日志，只让"配置真正生效 + 省掉无用的活"：
+
+| 改动 | 说明 |
+| --- | --- |
+| 启动时同步级别 | `Logging:LogLevel:Default` → `XTrace.Log.Level`（Trace/Debug/Information/Warning/Error/Critical/None 全映射），无法识别时保持原值 |
+| 零成本短路 | `Invoke` 进来先判断"当前会不会输出 Info"，不会就直接透传：不建 `Stopwatch`、不拼串、不碰响应流 |
+| 零分配计时 | `Stopwatch.StartNew()`（每请求一个对象）→ `Stopwatch.GetTimestamp()` 差值 |
+| 去掉二次前缀 | 原来 `EmitLog` 行内已有 `[req=xxx]`，`GatewayLogger.Info` 又拼一遍；改为直写 `XTrace` |
+| `StringBuilder` 预分配 | 默认 16 容量会扩容 4~5 次，按 256 起步 |
+
+修复后 C 组追平 B 组（39,357 vs 38,642），**即"打开 ProxyLogging 但级别为 Warning"与"关掉它"等价**。
+回归用例：`代理日志：级别跨体系同步 + 被过滤时零成本透传`。
+
+> ⚠️ 默认 `LogLevel` 仍是 `Information`：需要逐请求明细时保持它，会让日志按 Info 落盘；
+> 只想看告警就把 `Logging:LogLevel:Default` 设成 `Warning`，此时 ProxyLogging 自动零成本。
+> 若要长期保留访问日志，建议用 `Gateway:NginxAccessLog`（有 `RetainedFiles` 上限），而不是靠 ProxyLogging。
+
+### 4.5 剩余候选（尚未实测）
 
 | 候选 | 现象 | 验证方式 |
 | --- | --- | --- |
-| `ProxyLoggingMiddleware` 每请求拼 `StringBuilder` / 拼 URL 字符串 | 即使只记元数据，也每请求至少 3 次字符串分配 | 关闭 `ProxyLogging.Enabled` 再跑基线，看 RPS 差 |
 | `RateLimitMiddleware` 每请求拼 IP 桶 key 字符串 | per-IP 分桶意味着每请求一次 `IPAddress.ToString()` | 关闭限流对比 |
 | `NginxAccessLogMiddleware` 每请求算本地时区偏移 | 即使日志关闭也可能在做时间格式化 | 已默认关闭，确认无残余开销 |
 | `GatewayMetrics` 状态码字典写入 | 每请求一次字典查找 + 计数器自增 | `Metrics.Enabled=false` 对比 |
 | `SecurityHeadersMiddleware` 每响应 5 次 `SetIfAbsent` | 常量头，可预编码 | 关闭安全头对比 |
 
-方法固定：**一次只关一个模块，跑同一组场景，记录 RPS 与 P99 差值**。
+方法同上：**一次只关一个模块，跑同一组场景，记录 RPS 与 P99 差值**。
 不做"凭直觉优化"，也不在基线之外改结构。
 
 ---
@@ -177,6 +226,8 @@ SSE 那一行是最要命的：首包等于整条流的时长，意味着**网�
 - 网关的**固定成本约 1 ms**（P99 增量），不是吞吐杀手；小包高频场景下吞吐受限于治理管线而非 YARP。
 - 默认配置里真正该改的两处已改：**体日志默认关**、**压缩加阈值**。
 - 压测最大的产出不是数字，而是抓到了"**重试中间件全局缓冲**"这个把流式能力整体打断的缺陷。
+- P2 第一个热点（`ProxyLogging`）已定位并修复：**不是日志该不该开，而是配置的级别从来没被 NewLife 听过**。
+  修复后"开着日志 + Warning 级别"与"关掉日志"同速（≈39k req/s），比修复前快 20%。
 - 基线数字写进本文，后续任何性能改动都以这张表做回归对比。
 
 ---

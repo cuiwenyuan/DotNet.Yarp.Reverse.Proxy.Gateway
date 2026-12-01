@@ -5,6 +5,7 @@ using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
 using Microsoft.AspNetCore.Http;
+using NewLife.Log;
 
 namespace DotNet.Yarp.Reverse.Proxy.Gateway.Core;
 
@@ -23,6 +24,9 @@ namespace DotNet.Yarp.Reverse.Proxy.Gateway.Core;
 /// 性能取舍：以上 1)2) 都是"每请求一次全量内存拷贝 + UTF-8 解码 + 日志落盘"，
 /// 属于典型的吞吐杀手，因此 LogRequestBody / LogResponseBody 默认关闭，
 /// 默认路径只记录元数据（方法/URL/IP/状态码/耗时），不触碰请求流与响应流。
+/// 即便如此，"记录元数据"仍要拼一整行字符串；当日志级别把 Info 过滤掉（生产常配 Warning）时，
+/// 这一行会被丢弃，属于纯浪费。因此 Invoke 进来先做零分配的级别判断，不输出就直接透传
+/// （实测这一条占本中间件开销的绝大多数，补上后与"关闭 ProxyLogging"基本等价）。
 /// 该中间件注册在治理管线最外层、YARP 之前，因此能完整包裹"请求 -> 后端代理 -> 响应"。
 /// </summary>
 public class ProxyLoggingMiddleware
@@ -42,13 +46,18 @@ public class ProxyLoggingMiddleware
 
     public async Task Invoke(HttpContext context)
     {
-        if (!_options.Enabled)
+        // 两级短路，都必须是"零分配"的：
+        //   1) Enabled=false —— 显式关闭；
+        //   2) 当前日志级别已把 Info 过滤掉（生产常配 Warning）—— 此时拼出来的整行
+        //      字符串会被日志系统直接丢弃，属于纯浪费。压测显示这一条就占本中间件
+        //      开销的绝大部分（约 15% RPS），所以必须在 Stopwatch 之前就退出。
+        if (!_options.Enabled || !IsInfoEnabled())
         {
             await _next(context);
             return;
         }
 
-        var stopwatch = Stopwatch.StartNew();
+        var startTimestamp = Stopwatch.GetTimestamp();
 
         // 升级类请求（WebSocket/gRPC）不接管响应体，否则会破坏双向流。
         var isUpgrade = context.WebSockets.IsWebSocketRequest ||
@@ -106,7 +115,7 @@ public class ProxyLoggingMiddleware
             }
 
             var status = context.Response.StatusCode;
-            stopwatch.Stop();
+            var elapsedMs = ElapsedMs(startTimestamp);
 
             // 仅当响应体为文本类且不超过上限时才读取日志（大响应/二进制不读）。
             if (IsLoggableBody(context.Response.ContentType) && mem.Length <= _options.MaxBodyBytes)
@@ -120,17 +129,31 @@ public class ProxyLoggingMiddleware
             await mem.CopyToAsync(originalBody);
 
             var effectiveReqBody = ShouldLogRequestBody(context, status) ? reqBody : string.Empty;
-            EmitLog(context, status, stopwatch.ElapsedMilliseconds, reqHeaders, effectiveReqBody, respBody);
+            EmitLog(context, status, elapsedMs, reqHeaders, effectiveReqBody, respBody);
         }
         else
         {
             await _next(context);
-            stopwatch.Stop();
             var status = context.Response.StatusCode;
+            var elapsedMs = ElapsedMs(startTimestamp);
             var effectiveReqBody = ShouldLogRequestBody(context, status) ? reqBody : string.Empty;
-            EmitLog(context, status, stopwatch.ElapsedMilliseconds,
+            EmitLog(context, status, elapsedMs,
                 reqHeaders, effectiveReqBody, respBody);
         }
+    }
+
+    /// <summary>零分配耗时计算：Stopwatch.GetTimestamp 不产生对象，且跨 net6/8/10 一致可用。</summary>
+    private static long ElapsedMs(long startTimestamp)
+    {
+        var delta = Stopwatch.GetTimestamp() - startTimestamp;
+        return (long)(delta * 1000.0 / Stopwatch.Frequency);
+    }
+
+    /// <summary>当前日志系统是否真的会输出 Info（Enable + 级别）。避免拼完再被丢弃。</summary>
+    private static bool IsInfoEnabled()
+    {
+        var log = XTrace.Log;
+        return log is not null && log.Enable && log.Level <= LogLevel.Info;
     }
 
     private void EmitLog(HttpContext context, int status, long elapsedMs,
@@ -161,11 +184,13 @@ public class ProxyLoggingMiddleware
                 reqBody = _options.LogRequestBody ? reqBody : null,
                 respBody = _options.LogResponseBody ? respBody : null
             }, JsonOptions);
-            GatewayLogger.Info(line);
+            // 直接写 XTrace，不经 GatewayLogger：本行内已带 requestId 字段，
+            // 再走 GatewayLogger.Info 会二次拼接 [req=xxx] 前缀（多一次分配 + 重复信息）。
+            XTrace.WriteLine(line);
             return;
         }
 
-        var sb = new StringBuilder();
+        var sb = new StringBuilder(256);
         sb.Append('[').Append(DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff")).Append("] PROXY ");
         if (!string.IsNullOrEmpty(requestId)) sb.Append("[req=").Append(requestId).Append("] ");
         sb.Append(context.Request.Method).Append(' ');
@@ -180,7 +205,7 @@ public class ProxyLoggingMiddleware
         if (_options.LogResponseBody && respBody.Length > 0)
             sb.Append("\n  RespBody: ").Append(respBody);
 
-        GatewayLogger.Info(sb.ToString());
+        XTrace.WriteLine(sb.ToString());
     }
 
     private static readonly JsonSerializerOptions JsonOptions = new()

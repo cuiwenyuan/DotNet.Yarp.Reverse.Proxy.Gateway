@@ -91,7 +91,7 @@ S3 视压测环境而定。
 
 ---
 
-## 2. 性能基线（P0/P1 已完成 2026-12-01）
+## 2. 性能基线（P0/P1 已完成 2026-12-01，P2 第一批已落地）
 
 详见 [性能基线与 P0 优化](Performance-Baseline.zh-CN.md)。
 
@@ -100,7 +100,8 @@ S3 视压测环境而定。
 | **P0 默认值纠偏** | ①`ProxyLogging.LogRequestBody/LogResponseBody` 默认改为 `false` ②新增 `Gateway:Compression`（`MinimumBodyBytes` 等），用自研 `ThresholdResponseCompressionMiddleware` 替换框架压缩 | 体日志关闭 **+10% RPS**；压缩阈值省 3% 无用线缆字节 |
 | **P1 压测基线** | 新增 `tools/GatewayBenchBackend` + `tools/GatewayBench`（零 NuGet）+ `scripts/benchmark.ps1`，三场景（小 JSON / 1MB 文件 / SSE）× 直连与经网关对比 | 基线表已落档；网关固定成本 ≈ **1 ms P99** |
 | **P1 副产品（严重）** | 压测发现 `RetryMiddleware` 对**所有 GET 整段缓冲响应体**，导致 SSE 首包 = 整条流时长（1,526 ms） | 改为"仅可重试状态码 + ≤64KB 前缀"缓冲：小 JSON **+24%**、1MB 文件 **+130%**、SSE 首包 **1.49 ms** |
-| **P2 待启动** | 每请求分配热点（ProxyLogging 字符串、RateLimit IP key、Metrics 字典、安全头） | 方法已定：一次只关一个模块，跑同一组场景对比 |
+| **P2 第一批（ProxyLogging）2026-12-01** | 实测关闭 `ProxyLogging` 的差值：**+20% RPS / P99 −0.3 ms**；根因不是"日志该不该开"，而是 NewLife `XTrace` **不读 `Logging:LogLevel`**（配了 Warning 仍全量输出，且写 `TextFileLog` 到磁盘） | 级别同步 + 零成本短路 + 零分配计时 + 去二次前缀：修复后"开日志 + Warning"追平"关日志"（≈39k req/s） |
+| **P2 剩余待启动** | RateLimit IP key、Metrics 字典、安全头、NginxAccessLog 时区 | 方法不变：一次只关一个模块，跑同一组场景对比 |
 
 ## 3. 待评估（有想法，未定）
 
