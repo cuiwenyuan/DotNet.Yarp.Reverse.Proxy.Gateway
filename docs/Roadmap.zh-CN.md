@@ -91,7 +91,7 @@ S3 视压测环境而定。
 
 ---
 
-## 2. 性能基线（P0/P1 已完成 2026-12-01，P2 第一批已落地）
+## 2. 性能基线（P0 / P1 / P2 两批均已完成 2026-12-01）
 
 详见 [性能基线与 P0 优化](Performance-Baseline.zh-CN.md)。
 
@@ -102,7 +102,9 @@ S3 视压测环境而定。
 | **P1 副产品（严重）** | 压测发现 `RetryMiddleware` 对**所有 GET 整段缓冲响应体**，导致 SSE 首包 = 整条流时长（1,526 ms） | 改为"仅可重试状态码 + ≤64KB 前缀"缓冲：小 JSON **+24%**、1MB 文件 **+130%**、SSE 首包 **1.49 ms** |
 | **P2 第一批（ProxyLogging）2026-12-01** | 实测关闭 `ProxyLogging` 的差值：**+20% RPS / P99 −0.3 ms**；根因不是"日志该不该开"，而是 NewLife `XTrace` **不读 `Logging:LogLevel`**（配了 Warning 仍全量输出，且写 `TextFileLog` 到磁盘） | 零成本短路 + 零分配计时 + 去二次前缀：修复后"开日志 + Warn"追平"关日志"（≈39k req/s） |
 | **日志管道统一（B 方案）2026-12-01** | 两条全局日志体系并存：配置两套、格式两套、provider 互不相干 | `XTrace.Log` 换成 `XTraceLoggerAdapter`，网关日志进 `ILoggerFactory`；级别仍以 `Config/Core.config` 为准（方案 2），宿主只把同级别登记成 `Gateway` category 门槛；新增文件 sink 防止服务模式丢日志 |
-| **P2 剩余待启动** | RateLimit IP key、Metrics 字典、安全头、NginxAccessLog 时区 | 方法不变：一次只关一个模块，跑同一组场景对比 |
+| **P2 第二批（热路径机制修正）2026-12-01** | ①限流分桶键 `string`→`IPAddress`（去掉每请求 `RemoteIpAddress.ToString()`）②计时 `DateTime.UtcNow`→`Environment.TickCount64`（顺带修掉 NTP 回拨导致误限流的隐患）③状态码计数 `ConcurrentDictionary`→`long[600]`+`Interlocked` ④`X-Rate-Limit-Limit` 预格式化 | 交替 A/B 实测 **+1.6%，在噪声内**，P99 均为 2.49 ms。定位为"机制修正"，不宣称提速 |
+| **P2 明确不做** | 安全头 5 次 `SetIfAbsent`、`NginxAccessLog` 时区计算、继续拆治理中间件 | 单中间件成本已低于测量精度（±3%）；再往下需 BenchmarkDotNet，与"禁第三方包"冲突。理由见[性能基线 4.8](Performance-Baseline.zh-CN.md#48-不再继续挖的候选) |
+| **性能空白（已知未覆盖）** | WebSocket / gRPC 流式、自管 TLS 与 HTTP/2 下的吞吐、真实 SCM 服务形态压测、长稳 soak（内存/句柄/日志增长） | 见下节"待评估"；四项都不在 P0–P2 范围内，属"从没测过"而非"没做完" |
 
 ## 3. 待评估（有想法，未定）
 
@@ -112,6 +114,9 @@ S3 视压测环境而定。
 | 轻量 WAF（规则集） | 补 SQL 注入/XSS/路径穿越的基础拦截 | 规则来源与误报率需先验证；纯自研成本高 |
 | 只读 Dashboard 状态页 | 把 `/admin/status` + `/metrics` 变成人看得懂的页面 | 与 Agent 面板职责重叠，先想清楚"给谁看" |
 | gRPC / WebSocket 专项验证 | 现在只是"透传应该没问题"，没有用例证明 | 需要后端 stub + 客户端压测脚本 |
+| 自管 TLS / HTTP/2 下的吞吐 | 现在只验证了证书加载与握手失败能被拦住，没测 TLS 加解密的 CPU 代价与 HTTP/2 多路复用表现 | 需要压测客户端支持 TLS + h2（`GatewayBench` 目前只跑 h1 明文） |
+| 真实 SCM 服务形态压测 | 压测全是 console 直跑；服务模式下 LocalSystem→低权限账户、无控制台、`ContentRoot=AppContext.BaseDirectory`，线程池与 GC 行为可能不同 | 依赖 S2 剩余（账户 ACL + 安装脚本） |
+| 长稳 soak（内存/句柄/日志增长） | 现有压测都是 15 s 短跑；限流分桶（`MaxIpBuckets`）、熔断分桶、响应缓存、日志分片都是"蓄水池"，只有跑几小时才看得出漏 | 需要 2–4 小时无人值守任务 + 每 5 分钟采样 `WorkingSet`/`HandleCount`/日志目录体积 |
 
 ## 4. 已完成（归档，便于回溯）
 

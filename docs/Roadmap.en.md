@@ -95,7 +95,7 @@ From PoC measurements; see [assessment section 7](Windows-Service-NewLifeAgent-A
 
 ---
 
-## 2. Performance baseline (P0/P1 done 2026-12-01, P2 batch 1 landed)
+## 2. Performance baseline (P0 / P1 / both P2 batches done 2026-12-01)
 
 See [Performance Baseline and P0 Optimizations](Performance-Baseline.en.md).
 
@@ -106,7 +106,9 @@ See [Performance Baseline and P0 Optimizations](Performance-Baseline.en.md).
 | **P1 by-product (severe)** | Benchmarking revealed `RetryMiddleware` buffered the **entire response body for every GET**, making SSE TTFB equal to the whole stream (1,526 ms) | Changed to "retryable status codes only + ≤64 KB prefix": small JSON **+24%**, 1 MB file **+130%**, SSE TTFB **1.49 ms** |
 | **P2 batch 1 (ProxyLogging) 2026-12-01** | Measured the cost of disabling it: **+20% RPS, P99 −0.3 ms**. Root cause was not "should we log" but that NewLife `XTrace` **ignores `Logging:LogLevel`** (Warning still emitted everything, to `TextFileLog` on disk) | Zero-cost short circuit + allocation-free timing + no double prefix: after the fix "on at Warn" matches "off" (≈39k req/s) |
 | **Unified logging pipeline (option B) 2026-12-01** | Two coexisting global log systems: two configs, two formats, unrelated providers | `XTrace.Log` replaced by `XTraceLoggerAdapter`, so gateway logs flow into `ILoggerFactory`; level still comes from `Config/Core.config` (option 2), and the host just registers it as the `Gateway` category threshold; a file sink keeps service-mode logs alive |
-| **P2 remaining** | Rate-limit IP key, metrics dictionary, security headers, access-log timezone | Same method: disable one module at a time, rerun the same scenarios |
+| **P2 batch 2 (hot-path mechanics) 2026-12-01** | ① rate-limit bucket key `string`→`IPAddress` (drops the per-request `RemoteIpAddress.ToString()`) ② clock `DateTime.UtcNow`→`Environment.TickCount64` (also removes the false-rate-limiting hazard from NTP steps) ③ status codes `ConcurrentDictionary`→`long[600]` + `Interlocked` ④ `X-Rate-Limit-Limit` pre-formatted | Interleaved A/B measured **+1.6%, inside noise**, P99 2.49 ms on both sides. Recorded as a mechanics fix, not a speed-up |
+| **P2 deliberately dropped** | Security headers 5 × `SetIfAbsent`, `NginxAccessLog` timezone math, further middleware dissection | Per-middleware cost is now below measurement precision (±3%); going further needs BenchmarkDotNet, which the two-NuGet constraint forbids. See [baseline 4.8](Performance-Baseline.en.md#48-candidates-deliberately-dropped) |
+| **Known performance gaps** | WebSocket / gRPC streaming, throughput under self-managed TLS and HTTP/2, load testing in the real SCM service shape, long-running soak (memory / handles / log growth) | Listed under section 3; these were never in the P0–P2 scope — "never measured", not "unfinished" |
 
 ## 3. Under evaluation
 
@@ -116,6 +118,9 @@ See [Performance Baseline and P0 Optimizations](Performance-Baseline.en.md).
 | Lightweight WAF (rule set) | Baseline blocking of SQL injection / XSS / path traversal | Rule source and false-positive rate must be validated first; in-house cost is high |
 | Read-only dashboard page | Make `/admin/status` + `/metrics` human-readable | Overlaps with the Agent panel; decide "for whom" first |
 | Dedicated gRPC / WebSocket validation | Today it is "should pass through", with no test proving it | Needs a backend stub and a client load script |
+| Throughput under self-managed TLS / HTTP/2 | Only certificate loading and handshake rejection are verified; the TLS crypto cost and h2 multiplexing are unmeasured | Needs a TLS + h2 capable load client (`GatewayBench` currently speaks plain h1 only) |
+| Load test in the real SCM service shape | All benchmarks run as a console app; under a service account (low privilege, no console, `ContentRoot=AppContext.BaseDirectory`) thread-pool and GC behaviour may differ | Depends on the rest of S2 (account ACL + install scripts) |
+| Long-running soak (memory / handles / log growth) | Every benchmark is a 15 s sprint; the rate-limit bucket map, circuit buckets, response cache and log sharding are all reservoirs that only leak over hours | Needs a 2–4 h unattended run sampling `WorkingSet` / `HandleCount` / log-dir size every 5 minutes |
 
 ## 4. Done (archive for traceability)
 
