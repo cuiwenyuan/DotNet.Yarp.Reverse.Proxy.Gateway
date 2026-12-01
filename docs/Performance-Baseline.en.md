@@ -320,7 +320,7 @@ Two reading pitfalls, both discovered here:
 ### 5.3 Not covered here
 
 - **Duration**: 40 minutes. A genuine slow leak (a few bytes per request) needs 4–8 h to show, so this is "no observable leak within 40 minutes", not "leak-free forever".
-- **TLS / HTTP/2**: still plain-text h1.
+- **TLS / HTTP/2**: this run was plain-text h1; encryption and multiplexing are measured separately in section 6.
 - **`Metrics.IncludePathLabels=true`**: the path-label map is another unbounded-by-design accumulator; it is off by default and was not exercised.
 - **Service shape**: console run, not an SCM service account.
 
@@ -328,7 +328,71 @@ To extend, raise `-DurationMinutes` to 240; the script needs no changes.
 
 ---
 
-## 6. Conclusions
+## 6. TLS and HTTP/2: encryption cost and multiplexing (2026-12-01)
+
+Script: `scripts/tls-benchmark.ps1`. Two methodological differences from the earlier sections, both so that
+nothing else gets charged to TLS:
+
+- **Plain-text and TLS endpoints live in the same process.** Same code, same config, same thread pool; the
+  only variable is the client-side protocol.
+- **The Windows service host** (`Gateway.Service`) is used rather than the web host: only the service host
+  consumes `Gateway:Tls` (`ownsTransport=true`); the web host leaves TLS to IIS. This also exercises the
+  path that does not sit behind IIS.
+
+The certificate is generated on the fly (self-signed pfx, password passed via `${GW_PFX_PASSWORD}`, removed
+from the store afterwards). The client uses `--insecure` — **only chain validation is skipped; the handshake
+and symmetric crypto still run**, so the measured cost is real.
+
+### 6.1 Results
+
+16 logical cores / 32 connections (8 for the file case) / 15 s each / 3 rounds, first round dropped,
+even rounds reversed.
+
+| Scenario | HTTP | Conns | req/s | P50 ms | P99 ms | MB/s | Gateway CPU |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Direct to backend (baseline) | 1.1 | 32 | 118,662 | 0.24 | 1.33 | 5.9 | — |
+| Gateway · plain | 1.1 | 32 | 37,399 | 0.78 | 2.12 | 1.8 | 44.4% |
+| Gateway · TLS | 1.1 | 32 | 32,801 | 0.89 | 2.45 | 1.6 | 44.5% |
+| Gateway · TLS | **2.0** | 32 | 36,823 | 0.78 | 2.21 | 1.8 | 45.2% |
+| Gateway · TLS | **2.0** | **1** | 36,528 | 0.78 | 2.27 | 1.8 | 44.8% |
+| Gateway · TLS (1 MB file) | 1.1 | 8 | 1,306 | 5.35 | 22.39 | **1,306** | 45.2% |
+
+### 6.2 Four conclusions
+
+1. **TLS really costs 12.3% throughput and +0.33 ms P99 — while CPU barely moves (44.4% → 44.5%).**
+   With AES-NI, symmetric crypto is cheap; the cost sits in record-layer framing and the extra copy.
+   "HTTPS burns CPU" is not true at this scale. What actually deserves attention is **new connections per
+   second** (full handshakes), not steady-state throughput.
+2. **HTTP/2 largely wins the loss back**: 36,823 vs 37,399 plain — **98.5%** of plain text, with P99
+   0.24 ms *lower* than TLS on h1.1. ALPN plus HPACK neutralises the encryption overhead.
+3. **Single-connection multiplexing is the most practically useful finding**: one TCP connection carrying
+   32 concurrent streams reaches 36,528, versus 36,823 for 32 connections (0.8% apart). Connection count is
+   no longer a throughput precondition — on both the client→gateway and gateway→upstream sides, connections
+   and ports can be cut dramatically.
+4. **Bulk transfer is not held back by TLS**: 8 × 1 MB reached 1,306 MB/s at 45.2% CPU, the same order as
+   the JSON case. TLS is not the bandwidth bottleneck.
+
+> **Reading the CPU column**: every gateway row sits at 44–45% (≈7 of 16 cores). That does **not** mean the
+> gateway is saturated; it is the inherent ceiling of a 32-worker closed loop (0.78 ms per request × 32 ≈ 41k
+> req/s). Finding the real ceiling needs more concurrency. The purpose here is a protocol-stack comparison,
+> not a throughput maximum.
+
+### 6.3 Two traps that produce wrong conclusions
+
+1. **`--http2` silently downgrading.** `HttpRequestMessage.Version` defaults to `1.1` (non-null) and
+   overrides `HttpClient.DefaultRequestVersion` — setting the version only on the client makes `--http2`
+   run as 1.1 and then label 1.1 numbers as HTTP/2. It now sets `Version` plus `RequestVersionExact` per
+   request (failing loudly when h2 cannot be negotiated) and records the negotiated version in the result's
+   `httpVersion` field — **check that column before trusting any row**.
+2. **Ordering effects.** The first version reported "TLS is 27% faster than plain text", which is nonsense.
+   The direct run had just pushed the backend to 118k req/s; the plain-text gateway run inherited a
+   just-saturated backend, while the TLS runs came later with a cooled backend. Reversing even-numbered
+   rounds made the numbers self-consistent immediately (TLS −12.3%). This is the same family as the lesson
+   in 4.7 — **not only random noise, but systematic position bias**.
+
+---
+
+## 7. Conclusions
 
 - The gateway's **fixed cost is ~1 ms P99**, not a throughput killer; in small-packet/high-rate workloads the
   governance pipeline — not YARP — is the limit.
@@ -345,7 +409,10 @@ To extend, raise `-DurationMinutes` to 240; the script needs no changes.
   interleaved A/B; single-run results are not accepted**.
 - The 40-minute soak **found no leak**: working set stayed at 110–119 MB with no trend, handles oscillated
   between 2948 and 3055, rate-limit buckets stayed strictly bounded and the phase-2 IP switch evicted 10000
-  stale buckets, and throughput held its plateau. Still missing: 4–8 h runs and TLS/HTTP2 coverage.
+  stale buckets, and throughput held its plateau. Still missing: 4–8 h runs.
+- **TLS costs only 12.3%** (37.4k → 32.8k) with CPU essentially unchanged, and HTTP/2 wins it back to
+  98.5%; single-connection multiplexing carries 32 concurrent streams, so connection count is no longer
+  a throughput precondition. Handshake rate, not encryption, is what deserves attention.
 
 ---
 

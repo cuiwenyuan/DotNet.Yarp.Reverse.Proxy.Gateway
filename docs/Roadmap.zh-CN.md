@@ -114,7 +114,8 @@ S3 视压测环境而定。
 | **P2 第二批（热路径机制修正）2026-12-01** | ①限流分桶键 `string`→`IPAddress`（去掉每请求 `RemoteIpAddress.ToString()`）②计时 `DateTime.UtcNow`→`Environment.TickCount64`（顺带修掉 NTP 回拨导致误限流的隐患）③状态码计数 `ConcurrentDictionary`→`long[600]`+`Interlocked` ④`X-Rate-Limit-Limit` 预格式化 | 交替 A/B 实测 **+1.6%，在噪声内**，P99 均为 2.49 ms。定位为"机制修正"，不宣称提速 |
 | **P2 明确不做** | 安全头 5 次 `SetIfAbsent`、`NginxAccessLog` 时区计算、继续拆治理中间件 | 单中间件成本已低于测量精度（±3%）；再往下需 BenchmarkDotNet，与"禁第三方包"冲突。理由见[性能基线 4.8](Performance-Baseline.zh-CN.md#48-不再继续挖的候选) |
 | **长稳 soak（已完成 2026-12-01）** | 新增 `scripts/soak.ps1` + `soak.appsettings.json`；两阶段负载用伪造 XFF 打满分桶表、用查询池逼出缓存淘汰；新增 `/metrics` 的 `gateway_ratelimit_buckets` 与 `gateway_ratelimit_buckets_evicted_total` | 40 分钟实测：WS 110–119 MB 无增长、句柄 2948–3055 震荡、分桶严格有界、第 2 段回收 10000 个旧桶、吞吐进入平台无衰减。**未发现泄漏**；4–8 小时量级仍待做 |
-| **性能空白（已知未覆盖）** | WebSocket / gRPC 流式、自管 TLS 与 HTTP/2 下的吞吐、真实 SCM 服务形态压测、`Metrics.IncludePathLabels` 的路径表增长 | 见下节"待评估"；这几项都不在 P0–P2 范围内，属"从没测过"而非"没做完" |
+| **TLS / HTTP2（已完成 2026-12-01）** | 新增 `scripts/tls-benchmark.ps1`（自签证书 + 同一进程双端点）；`GatewayBench` 加 `--http2` / `--insecure` / `--connections`，并记录实际协商版本 | 实测：TLS 掉 12.3% 吞吐、CPU 几乎不动；HTTP/2 补回至明文 98.5%；**单连接承载 32 路并发**与 32 连接持平（差 0.8%）；1MB 文件 1,306 MB/s |
+| **性能空白（已知未覆盖）** | WebSocket / gRPC 流式、真实 SCM 服务形态压测、`Metrics.IncludePathLabels` 的路径表增长 | 见下节"待评估"；这几项都不在 P0–P2 范围内，属"从没测过"而非"没做完" |
 
 ## 3. 待评估（有想法，未定）
 

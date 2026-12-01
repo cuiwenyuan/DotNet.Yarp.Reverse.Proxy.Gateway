@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Globalization;
 using System.Net;
 using System.Net.Http;
+using System.Net.Security;
 using System.Text;
 using System.Text.Json;
 
@@ -25,18 +26,40 @@ using System.Text.Json;
 var options = BenchOptions.Parse(args);
 if (options is null) return 1;
 
+// 连接数默认为并发数：HTTP/1.1 下这就是"每个 worker 一条 keep-alive 连接"。
+// HTTP/2 下可以把它压到 1，去测"单连接多路复用"——那才是 h2 该被比较的形状。
+var connections = options.Connections > 0 ? options.Connections : options.Concurrency;
+
 using var handler = new SocketsHttpHandler
 {
-    MaxConnectionsPerServer = options.Concurrency,
+    MaxConnectionsPerServer = connections,
     // 压测要的是 keep-alive 复用下的稳态吞吐，不能让连接池定期回收把结果搅乱。
     PooledConnectionLifetime = Timeout.InfiniteTimeSpan,
     PooledConnectionIdleTimeout = Timeout.InfiniteTimeSpan,
     // 关掉自动解压：否则 HttpClient 会替我们把 gzip 解开，带宽一栏全变成"解压后的体积"。
     AutomaticDecompression = DecompressionMethods.None,
     AllowAutoRedirect = false,
-    UseProxy = false
+    UseProxy = false,
+    ConnectTimeout = TimeSpan.FromSeconds(10)
 };
+
+if (options.Insecure)
+{
+    // 只跳过证书链校验：握手与对称加解密全程照跑，测出来的仍是真实 TLS 开销。
+    handler.SslOptions = new SslClientAuthenticationOptions
+    {
+        RemoteCertificateValidationCallback = static (_, _, _, _) => true
+    };
+}
+
 using var client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(60) };
+if (options.UseHttp2)
+{
+    // RequestVersionExact：协商不到 h2 就直接报错，而不是静默降级到 1.1。
+    // 否则会拿 h1.1 的数字冒充 h2 的结果，比测不出更糟。
+    client.DefaultRequestVersion = HttpVersion.Version20;
+    client.DefaultVersionPolicy = HttpVersionPolicy.RequestVersionExact;
+}
 
 // 预热：JIT、TLS、连接建立、首个请求的路径缓存都会污染前几百毫秒的数据。
 if (options.WarmupSeconds > 0)
@@ -98,6 +121,14 @@ static async Task<WorkerResult> RunRequestWorkerAsync(HttpClient client, BenchOp
             }
 
             using var request = new HttpRequestMessage(HttpMethod.Get, url);
+            // 必须逐请求设版本：HttpRequestMessage.Version 默认就是 1.1（非 null），
+            // 它会盖掉 HttpClient.DefaultRequestVersion —— 只在 client 上设的话，
+            // --http2 会静默跑成 1.1，拿到的数字会冒充 h2 结果。
+            if (options.UseHttp2)
+            {
+                request.Version = HttpVersion.Version20;
+                request.VersionPolicy = HttpVersionPolicy.RequestVersionExact;
+            }
             if (options.AcceptGzip) request.Headers.TryAddWithoutValidation("Accept-Encoding", "gzip");
             if (options.XffPool > 0)
             {
@@ -107,6 +138,7 @@ static async Task<WorkerResult> RunRequestWorkerAsync(HttpClient client, BenchOp
             }
 
             using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead);
+            result.Protocol ??= response.Version.ToString();
             if ((Int32)response.StatusCode >= 400) result.Errors++;
 
             // 必须把响应体读完，否则连接无法归还连接池并复用——那样测的就不是 keep-alive 吞吐了。
@@ -137,6 +169,11 @@ static async Task<WorkerResult> RunSseWorkerAsync(HttpClient client, BenchOption
         try
         {
             using var request = new HttpRequestMessage(HttpMethod.Get, options.Url);
+            if (options.UseHttp2)
+            {
+                request.Version = HttpVersion.Version20;
+                request.VersionPolicy = HttpVersionPolicy.RequestVersionExact;
+            }
             using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead);
             if ((Int32)response.StatusCode >= 400)
             {
@@ -197,6 +234,12 @@ internal sealed class BenchOptions
     public Int32 XffBase { get; private set; }
     /// <summary>在 URL 后追加循环变化的 k 参数（0=不加），用于制造大量不同缓存键、逼出缓存淘汰。</summary>
     public Int32 QueryPool { get; private set; }
+    /// <summary>强制 HTTP/2（严格协商，失败即报错，不静默降级到 1.1）。需配 https URL。</summary>
+    public Boolean UseHttp2 { get; private set; }
+    /// <summary>跳过证书链校验，用于自签名证书的 TLS 压测（握手与加解密仍全程执行）。</summary>
+    public Boolean Insecure { get; private set; }
+    /// <summary>连接数上限（0=等于并发）。h2 下设为 1 可测"单连接多路复用"。</summary>
+    public Int32 Connections { get; private set; }
 
     public static BenchOptions? Parse(String[] args)
     {
@@ -217,6 +260,9 @@ internal sealed class BenchOptions
                 case "--xff-pool" when value is not null: options.XffPool = Math.Max(0, Int32.Parse(value)); i++; break;
                 case "--xff-base" when value is not null: options.XffBase = Math.Max(0, Int32.Parse(value)); i++; break;
                 case "--query-pool" when value is not null: options.QueryPool = Math.Max(0, Int32.Parse(value)); i++; break;
+                case "--http2": options.UseHttp2 = true; break;
+                case "--insecure": options.Insecure = true; break;
+                case "--connections" when value is not null: options.Connections = Math.Max(1, Int32.Parse(value)); i++; break;
                 case "-h":
                 case "--help":
                     PrintHelp();
@@ -230,6 +276,13 @@ internal sealed class BenchOptions
         if (options.Mode is not ("json" or "file" or "sse"))
         {
             Console.Error.WriteLine($"--mode 只能是 json / file / sse，收到：{options.Mode}");
+            return null;
+        }
+        if (options.UseHttp2 && !options.Url.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+        {
+            // Kestrel 只在 TLS 上协商 h2（除显式配置的 h2c）。这里直接拒绝，
+            // 免得"明文 + --http2"被当成 h2 数据拿去对比。
+            Console.Error.WriteLine("--http2 需要 https:// 地址：Kestrel 只在 TLS 上通过 ALPN 协商 h2。");
             return null;
         }
         return options;
@@ -250,6 +303,9 @@ internal sealed class BenchOptions
                               把 per-IP 限流分桶打满并逼出空闲回收；网关只信任本机来的 XFF）
           --query-pool <n>    在 URL 后追加循环变化的 k 参数（长稳压测用：制造 n 个缓存键、逼出缓存淘汰）
           --xff-base <n>      XFF 序号偏移，两段负载用不同 base 可验证"上一批 IP 的桶会被空闲回收"
+          --http2             强制 HTTP/2（严格协商，失败即报错而不是静默降级）。需配 https:// 地址
+          --insecure          跳过证书链校验，用于自签名证书的 TLS 压测（握手与加解密照跑）
+          --connections <n>   连接数上限（默认等于 --concurrency）。h2 下设为 1 可测"单连接多路复用"
           --out <路径>        把结果以 JSON 写到文件，便于脚本汇总
         """);
 }
@@ -260,6 +316,8 @@ internal sealed class WorkerResult
     public Int64 Errors;
     public Int64 Bytes;
     public Int64 Events;
+    /// <summary>首个成功响应实际协商到的协议（"1.1" / "2"）。</summary>
+    public String? Protocol;
     public List<Double> Latencies { get; }
     public List<Double> TimeToFirstByte { get; }
 
@@ -281,6 +339,8 @@ internal sealed class BenchResult
     public Double P50, P90, P95, P99, Max;
     public Double TtfbP50, TtfbP95;
     public String Mode = "json";
+    /// <summary>实际协商到的 HTTP 版本；用 --http2 时若这里不是 2，说明数据不能当 h2 用。</summary>
+    public String? Protocol;
 
     public Double Rps => Seconds > 0 ? Requests / Seconds : 0;
     public Double Mbps => Seconds > 0 ? Bytes / Seconds / 1024 / 1024 : 0;
@@ -295,6 +355,7 @@ internal sealed class BenchResult
         var ttfb = new List<Double>();
         foreach (var worker in workers)
         {
+            result.Protocol ??= worker.Protocol;
             result.Requests += worker.Requests;
             result.Errors += worker.Errors;
             result.Bytes += worker.Bytes;
@@ -336,7 +397,9 @@ internal sealed class BenchResult
     public void Print(BenchOptions options)
     {
         Console.WriteLine();
-        Console.WriteLine($"[{options.Label}] mode={options.Mode} concurrency={options.Concurrency} duration={Seconds:0.#}s"
+        Console.WriteLine($"[{options.Label}] mode={options.Mode} concurrency={options.Concurrency}"
+                          + (options.Connections > 0 ? $" connections={options.Connections}" : "")
+                          + $" http={Protocol ?? "?"} duration={Seconds:0.#}s"
                           + (options.AcceptGzip ? " accept-gzip" : ""));
         Console.WriteLine($"  请求数   : {Requests}（失败 {Errors}，{ErrorRate:0.00}%）");
         Console.WriteLine($"  吞吐     : {Rps:0.0} req/s");
@@ -353,7 +416,9 @@ internal sealed class BenchResult
         label = options.Label,
         mode = options.Mode,
         url = options.Url,
+        httpVersion = Protocol,
         concurrency = options.Concurrency,
+        connections = options.Connections > 0 ? options.Connections : options.Concurrency,
         durationSeconds = Math.Round(Seconds, 3),
         acceptGzip = options.AcceptGzip,
         requests = Requests,
