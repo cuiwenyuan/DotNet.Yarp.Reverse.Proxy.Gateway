@@ -46,7 +46,8 @@ public static class GatewayExtensions
         services.AddSingleton(sp => new GatewayMetrics(
             options.Metrics,
             sp.GetRequiredService<ConcurrencyLimitState>(),
-            sp.GetRequiredService<CircuitBreakerRegistry>()));
+            sp.GetRequiredService<CircuitBreakerRegistry>(),
+            sp.GetRequiredService<RateLimitState>()));
         services.AddSingleton<GatewayConfigReloader>();
         return services;
     }

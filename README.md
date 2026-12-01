@@ -283,6 +283,9 @@ DotNet.Yarp.Reverse.Proxy.Gateway/   # 仓库根（本地工作目录名可能�
 │   ├── verify.ps1                        # 验收脚本
 │   ├── benchmark.ps1                     # 三场景压测基线（直连 vs 经网关）
 │   ├── bench.appsettings.json            # 压测专用配置（放开限流、关缓存，隔离变量）
+│   ├── ab-benchmark.ps1                  # 交替 A/B：两份发布轮流打压，消除单轮噪声
+│   ├── soak.ps1                          # 长稳压测：内存/句柄/分桶回收采样（默认 45 分钟两阶段）
+│   ├── soak.appsettings.json             # 长稳专用配置（打开缓存与限流分桶，逼出淘汰路径）
 │   ├── echo_backend.py                   # 冒烟后端（web 集群）
 │   ├── smoke_api_5101.py                 # 冒烟后端（api 集群，重试链路验证）
 │   └── redir_backend.py                  # 冒烟后端（Location 改写验证）

@@ -104,7 +104,8 @@ S3 视压测环境而定。
 | **日志管道统一（B 方案）2026-12-01** | 两条全局日志体系并存：配置两套、格式两套、provider 互不相干 | `XTrace.Log` 换成 `XTraceLoggerAdapter`，网关日志进 `ILoggerFactory`；级别仍以 `Config/Core.config` 为准（方案 2），宿主只把同级别登记成 `Gateway` category 门槛；新增文件 sink 防止服务模式丢日志 |
 | **P2 第二批（热路径机制修正）2026-12-01** | ①限流分桶键 `string`→`IPAddress`（去掉每请求 `RemoteIpAddress.ToString()`）②计时 `DateTime.UtcNow`→`Environment.TickCount64`（顺带修掉 NTP 回拨导致误限流的隐患）③状态码计数 `ConcurrentDictionary`→`long[600]`+`Interlocked` ④`X-Rate-Limit-Limit` 预格式化 | 交替 A/B 实测 **+1.6%，在噪声内**，P99 均为 2.49 ms。定位为"机制修正"，不宣称提速 |
 | **P2 明确不做** | 安全头 5 次 `SetIfAbsent`、`NginxAccessLog` 时区计算、继续拆治理中间件 | 单中间件成本已低于测量精度（±3%）；再往下需 BenchmarkDotNet，与"禁第三方包"冲突。理由见[性能基线 4.8](Performance-Baseline.zh-CN.md#48-不再继续挖的候选) |
-| **性能空白（已知未覆盖）** | WebSocket / gRPC 流式、自管 TLS 与 HTTP/2 下的吞吐、真实 SCM 服务形态压测、长稳 soak（内存/句柄/日志增长） | 见下节"待评估"；四项都不在 P0–P2 范围内，属"从没测过"而非"没做完" |
+| **长稳 soak（已完成 2026-12-01）** | 新增 `scripts/soak.ps1` + `soak.appsettings.json`；两阶段负载用伪造 XFF 打满分桶表、用查询池逼出缓存淘汰；新增 `/metrics` 的 `gateway_ratelimit_buckets` 与 `gateway_ratelimit_buckets_evicted_total` | 40 分钟实测：WS 110–119 MB 无增长、句柄 2948–3055 震荡、分桶严格有界、第 2 段回收 10000 个旧桶、吞吐进入平台无衰减。**未发现泄漏**；4–8 小时量级仍待做 |
+| **性能空白（已知未覆盖）** | WebSocket / gRPC 流式、自管 TLS 与 HTTP/2 下的吞吐、真实 SCM 服务形态压测、`Metrics.IncludePathLabels` 的路径表增长 | 见下节"待评估"；这几项都不在 P0–P2 范围内，属"从没测过"而非"没做完" |
 
 ## 3. 待评估（有想法，未定）
 
@@ -116,7 +117,7 @@ S3 视压测环境而定。
 | gRPC / WebSocket 专项验证 | 现在只是"透传应该没问题"，没有用例证明 | 需要后端 stub + 客户端压测脚本 |
 | 自管 TLS / HTTP/2 下的吞吐 | 现在只验证了证书加载与握手失败能被拦住，没测 TLS 加解密的 CPU 代价与 HTTP/2 多路复用表现 | 需要压测客户端支持 TLS + h2（`GatewayBench` 目前只跑 h1 明文） |
 | 真实 SCM 服务形态压测 | 压测全是 console 直跑；服务模式下 LocalSystem→低权限账户、无控制台、`ContentRoot=AppContext.BaseDirectory`，线程池与 GC 行为可能不同 | 依赖 S2 剩余（账户 ACL + 安装脚本） |
-| 长稳 soak（内存/句柄/日志增长） | 现有压测都是 15 s 短跑；限流分桶（`MaxIpBuckets`）、熔断分桶、响应缓存、日志分片都是"蓄水池"，只有跑几小时才看得出漏 | 需要 2–4 小时无人值守任务 + 每 5 分钟采样 `WorkingSet`/`HandleCount`/日志目录体积 |
+| 延长 soak 到 4–8 小时 | 40 分钟只够排除"明显泄漏"；每请求几字节量级的慢漏需要更长时间才显著 | 直接 `scripts/soak.ps1 -DurationMinutes 240`；建议夜间跑，同时把 `LogLevel` 保持 `Warn` 避免磁盘写爆 |
 
 ## 4. 已完成（归档，便于回溯）
 

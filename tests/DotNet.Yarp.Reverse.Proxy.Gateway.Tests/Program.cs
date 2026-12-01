@@ -1372,6 +1372,12 @@ internal static class Program
         // 字符串重载保留（管理端/测试/外部调用）：解析同一 IP 也要落到同一个桶
         Check(!state.Acquire("10.1.2.3").Allowed, "字符串重载应解析到同一桶");
         Equal("1", state.LimitHeader, "X-Rate-Limit-Limit 用预格式化常量值");
+
+        // 长稳观测点：分桶数必须能从 /metrics 读出来，否则 soak 里看不到"只涨不降"
+        var metrics = new GatewayMetrics(new MetricsOptions(), null, null, state);
+        Equal(2, state.BucketCount, "两个不同 IP 应产生两个桶");
+        Check(metrics.RenderPrometheus().Contains("gateway_ratelimit_buckets 2", StringComparison.Ordinal),
+            "应输出 gateway_ratelimit_buckets 仪表");
         return Task.CompletedTask;
     }
 

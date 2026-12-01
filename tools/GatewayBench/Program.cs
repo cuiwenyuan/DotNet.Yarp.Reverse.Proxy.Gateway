@@ -68,7 +68,7 @@ static async Task<BenchResult> RunAsync(HttpClient client, BenchOptions options,
     {
         workers[i] = options.Mode == "sse"
             ? RunSseWorkerAsync(client, options, stopAt, collect)
-            : RunRequestWorkerAsync(client, options, stopAt, collect);
+            : RunRequestWorkerAsync(client, options, stopAt, collect, i);
     }
     var results = await Task.WhenAll(workers);
     wall.Stop();
@@ -77,18 +77,34 @@ static async Task<BenchResult> RunAsync(HttpClient client, BenchOptions options,
 }
 
 /// <summary>闭环保压：每个 worker 串行发请求（一条连接上 keep-alive 复用），直到时间到。</summary>
-static async Task<WorkerResult> RunRequestWorkerAsync(HttpClient client, BenchOptions options, Int64 stopAt, Boolean collect)
+static async Task<WorkerResult> RunRequestWorkerAsync(HttpClient client, BenchOptions options, Int64 stopAt, Boolean collect, Int32 workerIndex)
 {
     var result = new WorkerResult(collect);
     var buffer = new Byte[64 * 1024];
+    // 每个 worker 从错开的序号起步，避免所有连接同时打同一个 IP / 同一个缓存键。
+    var seq = (Int64)workerIndex * 7919;
+    var hasQuery = options.Url.IndexOf('?') >= 0;
 
     while (Stopwatch.GetTimestamp() < stopAt)
     {
         var started = Stopwatch.GetTimestamp();
         try
         {
-            using var request = new HttpRequestMessage(HttpMethod.Get, options.Url);
+            var n = seq++;
+            var url = options.Url;
+            if (options.QueryPool > 0)
+            {
+                url = url + (hasQuery ? "&" : "?") + "k=" + (n % options.QueryPool).ToString(CultureInfo.InvariantCulture);
+            }
+
+            using var request = new HttpRequestMessage(HttpMethod.Get, url);
             if (options.AcceptGzip) request.Headers.TryAddWithoutValidation("Accept-Encoding", "gzip");
+            if (options.XffPool > 0)
+            {
+                var id = (n % options.XffPool) + options.XffBase;
+                var ip = $"10.{(id >> 16) & 0xFF}.{(id >> 8) & 0xFF}.{id & 0xFF}";
+                request.Headers.TryAddWithoutValidation("X-Forwarded-For", ip);
+            }
 
             using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead);
             if ((Int32)response.StatusCode >= 400) result.Errors++;
@@ -172,6 +188,15 @@ internal sealed class BenchOptions
     public String? OutPath { get; private set; }
     /// <summary>手动带上 Accept-Encoding: gzip，用于对比压缩开关带来的带宽差异。</summary>
     public Boolean AcceptGzip { get; private set; }
+    /// <summary>
+    /// 伪造 X-Forwarded-For 的取值池大小（0=不发）。网关默认信任本机来的 XFF，
+    /// 所以压测可以借此制造大量不同客户端 IP，专门把"per-IP 限流分桶"这张表打满并逼出空闲回收。
+    /// </summary>
+    public Int32 XffPool { get; private set; }
+    /// <summary>XFF 取值的起始序号，用于错开两批互不相交的 IP（长稳里验证"老桶会被空闲回收"）。</summary>
+    public Int32 XffBase { get; private set; }
+    /// <summary>在 URL 后追加循环变化的 k 参数（0=不加），用于制造大量不同缓存键、逼出缓存淘汰。</summary>
+    public Int32 QueryPool { get; private set; }
 
     public static BenchOptions? Parse(String[] args)
     {
@@ -189,6 +214,9 @@ internal sealed class BenchOptions
                 case "--label" when value is not null: options.Label = value; i++; break;
                 case "--out" when value is not null: options.OutPath = value; i++; break;
                 case "--gzip": options.AcceptGzip = true; break;
+                case "--xff-pool" when value is not null: options.XffPool = Math.Max(0, Int32.Parse(value)); i++; break;
+                case "--xff-base" when value is not null: options.XffBase = Math.Max(0, Int32.Parse(value)); i++; break;
+                case "--query-pool" when value is not null: options.QueryPool = Math.Max(0, Int32.Parse(value)); i++; break;
                 case "-h":
                 case "--help":
                     PrintHelp();
@@ -218,6 +246,10 @@ internal sealed class BenchOptions
           --warmup <秒>       预热时长，默认 2
           --label <名称>      结果标签，默认 run（用于对比"直连 vs 经网关"）
           --gzip              请求时带上 Accept-Encoding: gzip（测压缩后的线缆带宽）
+          --xff-pool <n>      每请求伪造 X-Forwarded-For，取值循环覆盖 n 个不同 IP（长稳压测用：
+                              把 per-IP 限流分桶打满并逼出空闲回收；网关只信任本机来的 XFF）
+          --query-pool <n>    在 URL 后追加循环变化的 k 参数（长稳压测用：制造 n 个缓存键、逼出缓存淘汰）
+          --xff-base <n>      XFF 序号偏移，两段负载用不同 base 可验证"上一批 IP 的桶会被空闲回收"
           --out <路径>        把结果以 JSON 写到文件，便于脚本汇总
         """);
 }

@@ -301,6 +301,11 @@ DotNet.Yarp.Reverse.Proxy.Gateway/   # Repo root (local work dir may be named Do
 │       └── Config/Agent.config           # Service metadata & health thresholds (panel off by default)
 ├── scripts/
 │   ├── verify.ps1                        # Verification script
+│   ├── benchmark.ps1                     # Three-scenario baseline (direct vs via gateway)
+│   ├── bench.appsettings.json            # Benchmark config (rate limit open, cache off)
+│   ├── ab-benchmark.ps1                  # Interleaved A/B: alternates two builds to kill single-run noise
+│   ├── soak.ps1                          # Soak test: samples memory/handles/bucket eviction
+│   ├── soak.appsettings.json             # Soak config (cache and per-IP buckets on, to force eviction)
 │   ├── echo_backend.py                   # Smoke backend (web cluster)
 │   ├── smoke_api_5101.py                 # Smoke backend (api cluster, retry-chain test)
 │   └── redir_backend.py                  # Smoke backend (Location-rewrite test)

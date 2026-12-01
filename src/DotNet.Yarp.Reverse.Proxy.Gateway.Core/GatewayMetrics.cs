@@ -52,15 +52,18 @@ public sealed class GatewayMetrics
 
     private readonly ConcurrencyLimitState? _concurrencyState;
     private readonly CircuitBreakerRegistry? _circuitRegistry;
+    private readonly RateLimitState? _rateLimitState;
 
     public GatewayMetrics(
         MetricsOptions options,
         ConcurrencyLimitState? concurrencyState = null,
-        CircuitBreakerRegistry? circuitRegistry = null)
+        CircuitBreakerRegistry? circuitRegistry = null,
+        RateLimitState? rateLimitState = null)
     {
         _includePathLabels = options.IncludePathLabels;
         _concurrencyState = concurrencyState;
         _circuitRegistry = circuitRegistry;
+        _rateLimitState = rateLimitState;
     }
 
     /// <summary>请求开始：并发计数 +1。应在进入下游管线前调用。</summary>
@@ -250,6 +253,18 @@ public sealed class GatewayMetrics
             Interlocked.Read(ref _rateLimitRejected));
         AppendCounter(sb, "gateway_ratelimit_delayed_total", "Requests delayed by the rate limiter before being released.",
             Interlocked.Read(ref _rateLimitDelayed));
+        if (_rateLimitState is not null)
+        {
+            // 长稳观测点：per-IP 分桶字典是"蓄水池"，正常应稳定在 MaxIpBuckets 附近并随空闲回收下降；
+            // 只涨不降就说明回收失效（这正是短跑压测看不出来的那类漏）。
+            AppendGauge(sb, "gateway_ratelimit_buckets",
+                "Per-IP rate-limit buckets currently tracked (bounded by MaxIpBuckets).",
+                _rateLimitState.BucketCount);
+            // 分桶数恒定在上限时无法判断回收是否生效（删多少补多少），必须看这个累计值。
+            AppendCounter(sb, "gateway_ratelimit_buckets_evicted_total",
+                "Idle per-IP rate-limit buckets evicted so far (proves BucketIdleMinutes works).",
+                _rateLimitState.EvictedBuckets);
+        }
 
         // ---- 全局并发上限（nginx limit_conn）----
         AppendCounter(sb, "gateway_concurrency_acquired_total", "Requests that acquired a concurrency slot.",

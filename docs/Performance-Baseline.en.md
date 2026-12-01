@@ -281,7 +281,54 @@ What works: **alternate base/opt inside the same session** ([`scripts/ab-benchma
 
 ---
 
-## 5. Conclusions
+## 5. Soak test: 40 minutes measured
+
+Sprint benchmarks measure throughput; only long runs expose leaks. Every scenario above is a 15 s sprint, while the gateway holds several reservoirs — per-IP rate-limit buckets, circuit buckets, the response cache, log sharding — that only show up over time.
+
+Tooling: `scripts/soak.ps1` + `scripts/soak.appsettings.json` (default 45 min, two phases, sample every 5 min; this run used 40 min, sampling every 2 min).
+
+### 5.1 How the reservoirs are forced open
+
+Plain load does not work: one client means one IP and one URL, so the cache always hits and there is exactly one bucket. Two forging switches were added to the load client:
+
+| Switch | Effect |
+| --- | --- |
+| `--xff-pool 20000` | Forges `X-Forwarded-For` per request across 20,000 client IPs (the gateway only trusts XFF from loopback). The bucket map necessarily saturates and the eviction path runs |
+| `--query-pool 12000` | Appends a cycling `k` query parameter, creating 12,000 cache keys, far above `MaxCacheEntries=2000`, forcing continuous eviction |
+
+On the config side (`soak.appsettings.json`) both pools are sized to overflow: `MaxIpBuckets=10000` (below the XFF pool), `BucketIdleMinutes=1` (the 30 min default means "never evict" in any realistic soak), `Cache.MaxCacheEntries=2000` (below the query pool).
+
+**Two-phase load** is the key trick: phase 2 switches to a **disjoint** IP range (`--xff-base`), so every phase-1 bucket goes cold and eviction finally has something to delete.
+
+### 5.2 Results
+
+| Metric | Steady-state range | Verdict |
+| --- | --- | --- |
+| Working set | 110.4 – 118.9 MB (mean 115.2) | Slightly lower at the end, **no growth trend** |
+| Private bytes | 60.3 – 69.2 MB | Same |
+| Handle count | 2948 – 3055 (mean 2994) | Oscillates, **no monotonic rise** (the +87 end-to-end delta is the oscillation band, not a leak) |
+| Thread count | 85 – 104 | Normal thread-pool scaling |
+| Rate-limit buckets | peak 10000 (= `MaxIpBuckets`) | Strictly bounded |
+| Bucket eviction | **10000** evicted during phase 2 | **Idle eviction works** |
+| Throughput | plateau 8.8k–9.4k req/s, −5.6% overall | No sustained decay (the early 8 min drop is the cache settling into steady-state eviction; it then holds flat) |
+
+Two reading pitfalls, both discovered here:
+
+1. **Bucket count alone cannot prove eviction.** Once the map is full, a new IP triggers eviction and immediately takes the freed slot, so the count sits at 10000 — which looks like "no reclamation", while in reality it is "delete one, insert one". A monotonic counter `gateway_ratelimit_buckets_evicted_total` was added for this; only when it grows is eviction real (it grew by 10000 in phase 2).
+2. **`MaxIpBuckets` is an approximate cap**: the implementation checks the count and then inserts, so under concurrency it can overshoot by a few (10002 was observed once). Expected, not a bug.
+
+### 5.3 Not covered here
+
+- **Duration**: 40 minutes. A genuine slow leak (a few bytes per request) needs 4–8 h to show, so this is "no observable leak within 40 minutes", not "leak-free forever".
+- **TLS / HTTP/2**: still plain-text h1.
+- **`Metrics.IncludePathLabels=true`**: the path-label map is another unbounded-by-design accumulator; it is off by default and was not exercised.
+- **Service shape**: console run, not an SCM service account.
+
+To extend, raise `-DurationMinutes` to 240; the script needs no changes.
+
+---
+
+## 6. Conclusions
 
 - The gateway's **fixed cost is ~1 ms P99**, not a throughput killer; in small-packet/high-rate workloads the
   governance pipeline — not YARP — is the limit.
@@ -296,6 +343,9 @@ What works: **alternate base/opt inside the same session** ([`scripts/ab-benchma
   gain, but it removes the false-rate-limiting hazard from clock steps.
 - These numbers are the regression baseline for any future performance work — and any such work **must use an
   interleaved A/B; single-run results are not accepted**.
+- The 40-minute soak **found no leak**: working set stayed at 110–119 MB with no trend, handles oscillated
+  between 2948 and 3055, rate-limit buckets stayed strictly bounded and the phase-2 IP switch evicted 10000
+  stale buckets, and throughput held its plateau. Still missing: 4–8 h runs and TLS/HTTP2 coverage.
 
 ---
 

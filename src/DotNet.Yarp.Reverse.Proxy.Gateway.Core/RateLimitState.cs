@@ -55,11 +55,22 @@ public sealed class RateLimitState
 
     private Generation _generation;
     private long _lastEvictMs = Environment.TickCount64;
+    private long _evictedBuckets;
 
     public RateLimitState(RateLimitOptions options) => _generation = new Generation(options);
 
     /// <summary>当前每分钟配额（用于 X-Rate-Limit-Limit 头）。</summary>
     public int PerMinute => Volatile.Read(ref _generation).Options.PerMinute;
+
+    /// <summary>当前在册的 per-IP 分桶数量（受 <see cref="RateLimitOptions.MaxIpBuckets"/> 封顶）。</summary>
+    public int BucketCount => _buckets.Count;
+
+    /// <summary>
+    /// 累计回收的空闲分桶数。**只看 <see cref="BucketCount"/> 判断不了回收是否有效**：
+    /// 分桶表打满后，新 IP 会一边触发回收一边立刻补位，数量恒定在上限。
+    /// 这个计数器增长才说明回收真的在删条目（长稳压测用它验证 <see cref="RateLimitOptions.BucketIdleMinutes"/>）。
+    /// </summary>
+    public long EvictedBuckets => Interlocked.Read(ref _evictedBuckets);
 
     /// <summary>当前每分钟配额的预格式化字符串（热路径直接用，避免每请求 int.ToString）。</summary>
     public string LimitHeader => Volatile.Read(ref _generation).LimitHeader;
@@ -128,7 +139,7 @@ public sealed class RateLimitState
         {
             if (now - kv.Value.LastAccessMs > idleThresholdMs)
             {
-                _buckets.TryRemove(kv.Key, out _);
+                if (_buckets.TryRemove(kv.Key, out _)) Interlocked.Increment(ref _evictedBuckets);
             }
         }
     }
