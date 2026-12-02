@@ -112,13 +112,13 @@ CI/CD 与日志体系。本项目用**纯 .NET** 实现一套可托管在 IIS �
 | 包 / 引用 | 作用 | 类型 |
 | --- | --- | --- |
 | `Yarp.ReverseProxy` 2.3.0 | 微软官方反向代理内核 | 第三方 NuGet（允许） |
-| `NewLife.Core` 12.0.2026.1024 | 日志（XTrace）、配置、缓存基础设施 | 第三方 NuGet（允许，唯一额外第三方） |
-| `NewLife.Agent` 10.18.2026.1024 | Windows 服务安装/启停、健康监控、看门狗 | 第三方 NuGet（**仅 `Gateway.Service`**） |
+| `NewLife.Core` 12.1.2026.1201 | 日志（XTrace）、配置、缓存基础设施 | 第三方 NuGet（允许，唯一额外第三方） |
+| `NewLife.Agent` 10.19.2026.1201 | Windows 服务安装/启停、健康监控、看门狗 | 第三方 NuGet（**仅 `Gateway.Service`**） |
 | `Microsoft.AspNetCore.App` | ASP.NET Core 共享框架（HttpContext / 中间件等） | FrameworkReference（**非** NuGet） |
 | 其余全部 | 限流、缓存、认证、CORS、扩展名拦截、日志等 | 纯 C# BCL 自研 |
 
 > 说明：`Microsoft.AspNetCore.App` 是编写 ASP.NET Core 应用/中间件的**标准框架引用**，不属于第三方包。
-> `NewLife.Agent` 只依赖 `NewLife.Core` **同一版本**（12.0.2026.1024），不会引起版本漂移；
+> `NewLife.Agent` 只依赖 `NewLife.Core` **同一版本**（12.1.2026.1201），不会引起版本漂移；
 > 不采用 Windows 服务部署时它完全不出现在产物里。限流特意**没有**使用 `System.Threading.RateLimiting`
 > （.NET 7+ 专属），而是自研 `SimpleRateLimiter` 令牌桶以兼容 .NET 6 / 8 / 10 三目标框架。
 

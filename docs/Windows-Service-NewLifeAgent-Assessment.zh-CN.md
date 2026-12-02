@@ -4,6 +4,10 @@
 > 与当前 IIS + ANCM 部署方式做全面对比。
 >
 > 评估日期：2026-11-23 · 状态：**已实施 S1（2026-11-24）** · 结论：**可行；`NewLife.Agent` 已引入，双宿主跑通**
+>
+> **依赖升级（2026-12-02）**：`NewLife.Agent` → 10.19.2026.1201、`NewLife.Core` → 12.1.2026.1201。
+> 新版已把 Web 面板改为全量鉴权 + PBKDF2 哈希（首次本机设口令，删除 `WebAuthLevel`），
+> 因此下文 7.3 节「默认 admin/admin」属于历史风险快照；本项目仍默认 `EnableWebPanel=false`，结论不变。
 
 > **决策更新（2026-11-23）**：已批准引入第 3 个 NuGet 包 `NewLife.Agent`，并确定采用**独立宿主项目**形态——
 > 新增 `DotNet.Yarp.Reverse.Proxy.Gateway.Service`（Windows 服务宿主）与

@@ -10,7 +10,8 @@ namespace DotNet.Yarp.Reverse.Proxy.Gateway.Service;
 /// Windows 服务宿主：把 Gateway.Hosting 组装出来的 Web 应用挂到 NewLife.Agent 的服务外壳上。
 ///
 /// 生命周期契约：
-///   StartWork —— 构建并启动 Kestrel，**不阻塞**（必须立刻返回，否则 Agent 的健康检查循环无法运行）；
+///   StartWork —— 构建并启动 Kestrel，不阻塞；Agent 10.19 起本方法本身就在后台线程执行，
+///                SCM 不再等待它完成，因此必须与 StopWork 互斥，防止停机期间被重新挂上监听器；
 ///   StopWork  —— 在排空窗口内停止应用，让在途请求与长连接有机会自然结束。
 ///
 /// 注意：基类的 StartWork/StopWork 是 public，写成 protected 会编译报 CS0507。
@@ -24,7 +25,9 @@ public sealed class GatewayService : ServiceBase
     private static readonly TimeSpan FallbackDrainTimeout = TimeSpan.FromSeconds(30);
 
     private readonly String[] _hostArgs;
+    private readonly Object _lifecycleGate = new();
     private WebApplication? _app;
+    private Boolean _stopping;
 
     public GatewayService(String[] hostArgs)
     {
@@ -34,8 +37,8 @@ public sealed class GatewayService : ServiceBase
         DisplayName = "YARP Reverse Proxy Gateway";
         Description = ".NET reverse-proxy gateway (YARP) hosted as a Windows service";
 
-        // 关闭 Agent 自带的 Web 管理面板：它默认开启、默认口令 admin/admin、额外监听 5580。
-        // 网关自身已有 /admin/status 与 /metrics，多一个默认口令的管理面是纯风险，不是功能。
+        // 关闭 Agent 自带的 Web 管理面板：新版虽有首次本机设口令 + PBKDF2 哈希 + 默认全量鉴权，
+        // 但仍额外监听 5580；网关自身已有 /admin/status 与 /metrics，少一个管理面就少一条攻击路径。
         // 配置文件 Config/Agent.config 里也写了 false，这里再设一次作为兜底（配置缺失时仍然安全）。
         try
         {
@@ -67,14 +70,26 @@ public sealed class GatewayService : ServiceBase
             throw;
         }
 
-        _app = app;
-
-        // 不 await：RunAsync 会一直挂到停机信号，阻塞在这里会让 Agent 的运行循环停摆。
-        // 异常交给下面的延续处理并写日志，避免"静默死掉但服务状态还是 Running"。
-        _ = app.RunAsync().ContinueWith(t =>
+        // Agent 10.19 起 StartWork 在后台执行，SCM 不再等它完成。若此时已收到停止请求，
+        // 绝不能把刚构建的 app 挂上去，否则会出现"停完又启动"的孤儿监听。
+        lock (_lifecycleGate)
         {
-            if (t.Exception is not null) WriteLog("网关运行异常：{0}", t.Exception);
-        }, TaskContinuationOptions.OnlyOnFaulted);
+            if (_stopping)
+            {
+                (app as IDisposable)?.Dispose();
+                WriteLog("服务正在停止，放弃已构建的网关");
+                return;
+            }
+
+            _app = app;
+
+            // 不 await：RunAsync 会一直挂到停机信号，阻塞在这里会让 Agent 的运行循环停摆。
+            // 异常交给下面的延续处理并写日志，避免"静默死掉但服务状态还是 Running"。
+            _ = app.RunAsync().ContinueWith(t =>
+            {
+                if (t.Exception is not null) WriteLog("网关运行异常：{0}", t.Exception);
+            }, TaskContinuationOptions.OnlyOnFaulted);
+        }
 
         WriteLog("网关已启动（{0}），排空窗口 {1:0} 秒（Gateway:Shutdown:DrainSeconds）",
             reason, ResolveDrainTimeout(app).TotalSeconds);
@@ -84,7 +99,14 @@ public sealed class GatewayService : ServiceBase
     {
         base.StopWork(reason);
 
-        var app = Interlocked.Exchange(ref _app, null);
+        WebApplication? app;
+        lock (_lifecycleGate)
+        {
+            // 先置停止标志再摘 app：与后台 StartWork 互斥，杜绝停机后又被挂上监听器。
+            _stopping = true;
+            app = _app;
+            _app = null;
+        }
         if (app is null) return;
 
         // 排空窗口在停止时读取（而不是启动时缓存）：配置热重载会原地更新同一个 GatewayOptions 实例，

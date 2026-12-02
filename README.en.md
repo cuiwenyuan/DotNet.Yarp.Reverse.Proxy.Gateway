@@ -120,13 +120,15 @@ has exactly two packages.
 | Package / Reference | Role | Type |
 | --- | --- | --- |
 | `Yarp.ReverseProxy` 2.3.0 | Microsoft's official reverse-proxy core | 3rd-party NuGet (allowed) |
-| `NewLife.Core` 12.0.2026.1024 | Logging (XTrace), config, cache infra | 3rd-party NuGet (allowed, only extra 3rd-party) |
-| `NewLife.Agent` 10.18.2026.1024 | Windows service install/start/stop, health monitoring, watchdog | 3rd-party NuGet (**`Gateway.Service` only**) |
+| `NewLife.Core` 12.1.2026.1201 | Logging (XTrace), config, cache infra | 3rd-party NuGet (allowed, only extra 3rd-party) |
+| `NewLife.Agent` 10.19.2026.1201 | Windows service install/start/stop, health monitoring, watchdog | 3rd-party NuGet (**`Gateway.Service` only**) |
 | `Microsoft.AspNetCore.App` | ASP.NET Core shared framework (HttpContext / middleware, etc.) | FrameworkReference (**not** NuGet) |
 | Everything else | Rate limit, cache, auth, CORS, ext block, logging | Pure C# BCL |
 
 > Note: `Microsoft.AspNetCore.App` is the **standard framework reference** for writing ASP.NET Core
 > apps/middleware — not a third-party package, so it does not violate the "two NuGet only" rule.
+> `NewLife.Agent` depends only on the **same version** of `NewLife.Core` (12.1.2026.1201), so there is
+> no version drift; when not deploying as a Windows Service it never enters the artifact at all.
 > Rate limiting deliberately does **not** use `System.Threading.RateLimiting` (.NET 7+ only); instead
 > a self-built `SimpleRateLimiter` token bucket keeps .NET 6 / 8 / 10 multi-targeting compatible.
 

@@ -265,10 +265,13 @@ Invoke-RestMethod -Method Post http://localhost:5000/admin/reload   # manual fal
 
 ### 6.1 The built-in Agent panel is off
 
-`EnableWebPanel=false` ships as the default because the panel uses `admin/admin` and an extra
-port 5580 — a default-credentialed control plane is pure risk on a public reverse proxy. The
-gateway already exposes `GET /metrics` and `GET /admin/status`. If you really need process-level
-management, set `EnableWebPanel=true`, change `WebPassword` immediately, and keep `WebBind=127.0.0.1`.
+`EnableWebPanel=false` ships as the default. Agent 10.19 already tightened the panel to
+first-run local admin password + PBKDF2 salted hash + full authentication and login throttling by
+default; remote plaintext access now requires explicit `AllowInsecureRemote=true`. It still opens
+port 5580, though — on a public reverse proxy, one fewer control plane means one fewer attack path.
+The gateway already exposes `GET /metrics` and `GET /admin/status`. If you really need process-level
+management, set `EnableWebPanel=true`, set a strong password locally (or pre-seed a `WebPassword`
+hash), and keep `WebBind=127.0.0.1`. Do not use the old `WebAuthLevel` — it was removed in 10.19.
 
 ### 6.2 Process-level self-healing (something IIS cannot do)
 

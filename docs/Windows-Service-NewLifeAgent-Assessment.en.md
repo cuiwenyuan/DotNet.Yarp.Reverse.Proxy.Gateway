@@ -4,6 +4,11 @@
 > the current IIS + ANCM deployment.
 >
 > Date: 2026-11-23 · Status: **S1 implemented (2026-11-24)** · Verdict: **feasible; `NewLife.Agent` adopted, dual hosts running**
+>
+> **Dependency upgrade (2026-12-02)**: `NewLife.Agent` → 10.19.2026.1201, `NewLife.Core` → 12.1.2026.1201.
+> The new Agent moved the web panel to full authentication with PBKDF2 hashing (local admin password on
+> first run; `WebAuthLevel` removed). Section 7.3's "default admin/admin" is therefore a historical risk
+> snapshot; this project still ships `EnableWebPanel=false`, so the verdict is unchanged.
 
 > **Decision update (2026-11-23)**: the third NuGet package `NewLife.Agent` is approved, and the chosen shape is a
 > **standalone host project** — a new `DotNet.Yarp.Reverse.Proxy.Gateway.Service` (Windows Service host) plus a

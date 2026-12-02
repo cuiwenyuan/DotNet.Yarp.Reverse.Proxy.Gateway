@@ -13,9 +13,9 @@
 
   <ItemGroup>
     <!-- 第 3 个（也是唯一新增的）NuGet 包：Windows 服务安装/卸载/启停、健康监控、看门狗。
-         它只依赖 NewLife.Core 12.0.2026.1024，与本项目使用的版本完全一致，不会引起版本漂移。
+         它只依赖 NewLife.Core 12.1.2026.1201，与本项目使用的版本完全一致，不会引起版本漂移。
          只出现在本宿主项目里——Core 仍是两个包，Hosting 仍是 YARP 一个包。 -->
-    <PackageReference Include="NewLife.Agent" Version="10.18.2026.1024" />
+    <PackageReference Include="NewLife.Agent" Version="10.19.2026.1201" />
   </ItemGroup>
 
   <ItemGroup>

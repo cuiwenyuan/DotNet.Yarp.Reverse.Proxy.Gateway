@@ -259,13 +259,15 @@ Invoke-RestMethod -Method Post http://localhost:5000/admin/reload
 
 默认**已关闭**（`Config\Agent.config` 的 `EnableWebPanel=false`）。
 
-原因：该面板默认口令 `admin/admin`、额外监听 5580。对公网反向代理来说，多一个默认口令的  
-管理面是纯风险。网关自身已有两个只读端点，日常够用：
+Agent 10.19 虽已把面板安全模型改为「首次在本机设置管理员口令 + PBKDF2 加盐哈希 + 默认全量鉴权与登录限速」，
+远程明文访问也要显式 `AllowInsecureRemote=true`，但它仍会额外监听 5580。对公网反向代理来说，少一个管理面
+就少一条攻击路径。网关自身已有两个只读端点，日常够用：
 
 - `GET /metrics` —— Prometheus 文本，接监控
 - `GET /admin/status` —— 运行状态 JSON（版本、启动时间、内存、热重载、治理快照）
 
-确实需要进程级管理面板时，改 `EnableWebPanel=true` + 立即修改 `WebPassword` + 保持 `WebBind=127.0.0.1`。
+确实需要进程级管理面板时，改 `EnableWebPanel=true` + 在本机设强口令（或预置 `WebPassword` 哈希）+
+保持 `WebBind=127.0.0.1`；不要用旧的 `WebAuthLevel`（10.19 已删除该项）。
 
 ### 6.2 进程级自愈（IIS 没有的能力）
 
