@@ -339,16 +339,62 @@ Forty minutes only rules out obvious leaks. This run took `-DurationMinutes 240`
 2. **Eviction is only visible in the cumulative counter.** Bucket count sits at 10,000–10,002 the whole time, showing nothing; `gateway_ratelimit_buckets_evicted_total` climbing to 10,001 is what proves old buckets were deleted after the IP switch.
 3. The 12% phase-2 throughput gap is within known single-run noise, not an optimization.
 
-**Conclusion**: no memory, handle or thread leak over four hours / 195 million requests, buckets strictly bounded with working eviction, and no throughput decay. Still uncovered: eight-hour scale, the SCM service shape, and `Metrics.IncludePathLabels=true`.
+**Conclusion**: no memory, handle or thread leak over four hours / 195 million requests, buckets strictly bounded with working eviction, and no throughput decay. At the time, eight-hour scale, the SCM service shape and `Metrics.IncludePathLabels=true` were still uncovered (the last one was measured in 5.5).
 
 ### 5.4 Not covered here
 
 - **Duration**: 40 minutes (5.2) plus 4 hours (5.3). Eight hours is still uncovered; the claim is "no observable leak within four hours", not "leak-free forever".
 - **TLS / HTTP/2**: this run was plain-text h1; encryption and multiplexing are measured separately in section 6.
-- **`Metrics.IncludePathLabels=true`**: the path-label map is another unbounded-by-design accumulator; it is off by default and was not exercised.
+- **`Metrics.IncludePathLabels=true`**: the path-label cardinality issue was measured and fixed in 5.5.
 - **Service shape**: console run, not an SCM service account.
 
 To extend to eight hours, raise `-DurationMinutes` to 480; the script needs no changes.
+
+### 5.5 Path-label cardinality: a real unbounded accumulator (2026-12-02)
+
+With `Metrics.IncludePathLabels=true`, `GatewayMetrics._pathCounts` accumulates counts keyed by the
+**first URL segment**. Scanners, random tokens and multi-tenant prefixes can make that segment vary
+without limit — this was the last accumulator that was unbounded by design.
+`scripts/pathlabels-benchmark.ps1` with `--path-pool 1000000` generates one million distinct prefixes
+at concurrency 24. All responses are 404 (random prefixes match no route) by design: metrics are
+recorded in the middleware's finally block, independent of status code.
+
+**Before the fix** (60 minutes, 68,578,242 requests):
+
+| Time | Labels | Gateway WS | Private bytes | `/metrics` size | Scrape time |
+| --- | --- | --- | --- | --- | --- |
+| 0 min | 0 | 71.56 MB | 29.29 MB | 0.01 MB | 55 ms |
+| 4 min | 366,059 | 141.5 MB | 96.27 MB | 15.5 MB | 1,160,729 ms |
+| 25 min | 1,000,000 | 229.17 MB | 184.83 MB | 42.84 MB | 168,595 ms |
+| 58 min | 1,000,000 | 642.26 MB | 599.32 MB | 42.84 MB | 112,589 ms |
+
+There was no cap and no eviction. At one million labels, `/metrics` emitted **42.84 MB** and took
+**150 seconds** to scrape — no Prometheus scraper could meet a deadline on that, and every scrape
+allocated tens of MB transiently. Working set kept rising from 229 MB to 642 MB after the label count
+plateaued; that part cannot be attributed solely to the label table (the count stopped growing) and is
+more likely GC heap drift from 19k req/s allocations plus a 43 MB serialization every two minutes.
+The unbounded table and scrape cost stand on their own without that memory attribution.
+
+**Fix**: follow the existing `MaxIpBuckets` pattern with `Gateway:Metrics:MaxPathLabels` (default
+**1000**). Past the cap, new prefixes go to `path="other"` — totals are preserved, only the breakdown
+is lost, the same treatment as out-of-range status codes. Two metrics were added:
+`gateway_metrics_path_labels` (current label count, so sampling never has to pull the full text) and
+`gateway_metrics_path_labels_overflow_total` (cumulative requests attributed to `other`, proving that
+nothing was dropped).
+
+**After the fix** (cap 1000, the same one-million-prefix pool, 12 minutes, 14,075,032 requests):
+
+| Metric | Before (peak) | After (steady) |
+| --- | --- | --- |
+| Labels | 1,000,000 and still growing | **1,002** (1000 + other + concurrency slack), flat throughout |
+| `/metrics` size | 42.84 MB | **0.07 MB** |
+| Scrape time | 150,000 ms (peak 1,160,729 ms) | **~300 ms** |
+| Gateway WS | 229 → 642 MB after plateau | 83.85 → 87.61 MB, no trend |
+| Routed to `other` | no such mechanism | 14,103,554 calls (~99.9%), totals intact |
+
+Twelve minutes is too short to judge a handle trend (1770 → 1838), but the bounded table and the
+scrape cost are verified. Test gate #45 pins the cap, the overflow counter, total preservation, and
+continued per-path counting for labels already in the table.
 
 ---
 
@@ -582,6 +628,7 @@ entirely as high throughput**; only the "must carry grpc-status" assertion caugh
 - **WebSocket is in the same league as plain HTTP**: RTT P99 2.19 ms versus 2.12 ms, 0.59 ms extra per
   message; upgrade handshakes reach 1,725 conn/s (P50 11.4 ms) and are the cost line for reconnect storms;
   each connection costs ~46 KB and 2 handles, so 10,000 connections ≈ 450 MB.
+- **`IncludePathLabels` was a real defect**: one million prefixes produced a 42.84 MB `/metrics` and a 150-second scrape; with `MaxPathLabels=1000` the table stays at 1002 labels, scrape is 0.07 MB / 300 ms, and overflow traffic lands in `path="other"` with totals intact.
 - **gRPC needs no extra NuGet to be verified**: unary costs 34.9% of direct throughput and +0.557 ms per
   RPC; one h2 connection carries 32 streams at 97.6% of the 32-connection rate; streaming and 1 MB
   messages are not buffered; `grpc-status` and trailers-only errors pass through unchanged. The two

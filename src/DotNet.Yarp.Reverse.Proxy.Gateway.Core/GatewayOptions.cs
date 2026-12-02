@@ -442,6 +442,12 @@ public class MetricsOptions
 
     /// <summary>是否按路径前缀打标（会引入高基数标签，默认关闭）。</summary>
     public bool IncludePathLabels { get; set; }
+
+    /// <summary>
+    /// 路径标签数量上限，防止扫描器/随机 token 把标签表撑到无界（默认 1000）。
+    /// 超出后新前缀统一计入 path="other"，总量不丢；上限是近似值（并发下可能多出几个条目）。
+    /// </summary>
+    public int MaxPathLabels { get; set; } = 1000;
 }
 
 /// <summary>上游超时控制配置（对应 nginx 的 proxy_connect_timeout / proxy_read_timeout）。</summary>

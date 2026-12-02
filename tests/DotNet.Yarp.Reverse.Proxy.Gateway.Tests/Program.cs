@@ -68,6 +68,7 @@ internal static class Program
         await Run("重试：200 响应边写边到达（不做整段缓冲）", TestRetryStreamsSuccessResponse);
         await Run("重试：可重试状态码仍会换节点重放", TestRetryReplaysRetryableStatus);
         await Run("指标：状态码数组分桶计数与越界归入 other", TestMetricsStatusCodeBuckets);
+        await Run("指标：路径标签表有上限，新前缀归入 other 且总量不丢", TestMetricsPathLabelCap);
         await Run("限流：按 IPAddress 分桶（不依赖字符串键）", TestRateLimitIpAddressBuckets);
         await Run("端点协议校验：h2c 需显式 Http2，非法值启动前失败", TestEndpointProtocols);
 
@@ -1397,6 +1398,40 @@ internal static class Program
             "Prometheus 应输出 200 的计数");
         Check(text.Contains("gateway_requests_by_status{code=\"other\"} 2", StringComparison.Ordinal),
             "Prometheus 应把越界状态码输出为 other 标签");
+        return Task.CompletedTask;
+    }
+
+    /// <summary>
+    /// 路径标签是scan/随机 token 最容易撑爆的高基数维度。上限必须生效：
+    /// 新前缀归入 other（总量不丢），且 /metrics 不会被几十 MB 的路径明细拖死。
+    /// </summary>
+    private static Task TestMetricsPathLabelCap()
+    {
+        var (metrics, _, _) = NewMetrics(metricsOptions: new MetricsOptions
+        {
+            IncludePathLabels = true,
+            MaxPathLabels = 3
+        });
+
+        for (var i = 0; i < 100; i++)
+        {
+            metrics.RecordEnd(200, $"/r{i}/api/echo", 1);
+        }
+
+        Equal(4, metrics.PathLabelCount, "3 个真实前缀 + 1 个 other 桶，不应随请求数增长");
+        Equal(97L, metrics.PathLabelOverflow, "超出上限的 97 个前缀应计入溢出计数");
+        Equal(100L, metrics.GetSnapshot().TotalRequests, "归入 other 不是丢弃，总量仍须完整");
+
+        var text = metrics.RenderPrometheus();
+        Check(text.Contains("gateway_requests_by_path{path=\"other\"} 97", StringComparison.Ordinal),
+            "Prometheus 应输出 other 桶的累计计数");
+        Check(text.Contains("gateway_metrics_path_labels_overflow_total 97", StringComparison.Ordinal),
+            "Prometheus 应输出溢出计数器");
+
+        // 已知前缀仍按原路径细分，不能被 other 吞掉；再打一次后重新渲染应为 2
+        metrics.RecordEnd(200, "/r0/api/echo", 1);
+        Check(metrics.RenderPrometheus().Contains("gateway_requests_by_path{path=\"/r0\"} 2", StringComparison.Ordinal),
+            "表内前缀应继续按原路径计数，不算溢出");
         return Task.CompletedTask;
     }
 

@@ -1,0 +1,219 @@
+{
+  "_comment": [
+    "路径标签专项压测配置：拷到发布目录覆盖 appsettings.json 后使用。",
+    "只打开 Metrics.IncludePathLabels，关掉缓存以隔离变量；限流保留但不发 XFF 时只有一个桶。",
+    "压测客户端用 --path-pool N 制造 N 个不同的 URL 第一段，逼出 _pathCounts 的增长。",
+    "注意 GetPathPrefix 只取第一段：/r123/api/echo -> /r123，query 参数不影响 key。",
+    "MaxPathLabels 是标签表上限；超出后新前缀归入 path=\"other\"，总量不丢但不再细分。"
+  ],
+  "Logging": {
+    "LogLevel": {
+      "Default": "Warning",
+      "Microsoft.AspNetCore": "Warning",
+      "Yarp": "Warning"
+    }
+  },
+  "AllowedHosts": "*",
+  "ReverseProxy": {
+    "Routes": {
+      "api-route": {
+        "ClusterId": "api-cluster",
+        "Match": {
+          "Path": "/api/{**catch-all}"
+        }
+      },
+      "web-route": {
+        "ClusterId": "api-cluster",
+        "Match": {
+          "Path": "/web/{**catch-all}"
+        },
+        "Transforms": [
+          {
+            "PathRemovePrefix": "/web"
+          }
+        ]
+      }
+    },
+    "Clusters": {
+      "api-cluster": {
+        "LoadBalancingPolicy": "RoundRobin",
+        "HttpRequest": {
+          "ActivityTimeout": "00:01:00"
+        },
+        "Destinations": {
+          "bench": {
+            "Address": "http://127.0.0.1:5101/"
+          }
+        }
+      }
+    }
+  },
+  "Gateway": {
+    "RateLimit": {
+      "PerMinute": 100000000,
+      "Burst": 0,
+      "DelayEnabled": false,
+      "PerIp": true,
+      "MaxIpBuckets": 10000,
+      "BucketIdleMinutes": 1
+    },
+    "Cors": {
+      "AllowedOrigins": []
+    },
+    "Auth": {
+      "Required": false,
+      "Keys": [],
+      "Jwt": {
+        "Enabled": false
+      }
+    },
+    "Cache": {
+      "Enabled": false,
+      "DefaultTtlSeconds": 30,
+      "MaxCacheEntries": 2000,
+      "CacheableStatusCodes": [
+        200
+      ]
+    },
+    "Security": {
+      "Enabled": true,
+      "BlockedExtensions": [
+        "aspx",
+        "asp",
+        "php",
+        "jsp"
+      ],
+      "StatusCode": 403
+    },
+    "IpFilter": {
+      "Enabled": false,
+      "Allow": [],
+      "Deny": [],
+      "StatusCode": 403
+    },
+    "RequestSize": {
+      "Enabled": true,
+      "MaxBytes": 10485760,
+      "StatusCode": 413
+    },
+    "Retry": {
+      "Enabled": true,
+      "MaxRetries": 1,
+      "RetryableStatusCodes": [
+        502,
+        504
+      ],
+      "RetryOnConnectionError": true,
+      "RetryOnHttp500": false
+    },
+    "CircuitBreaker": {
+      "Enabled": true,
+      "FailureThreshold": 1000000,
+      "OpenSeconds": 30,
+      "HalfOpenMaxRequests": 1,
+      "FailureStatusCodes": [
+        500,
+        502,
+        503,
+        504
+      ],
+      "StatusCode": 503
+    },
+    "HttpTimeout": {
+      "Enabled": true,
+      "ConnectSeconds": 10
+    },
+    "Tls": {
+      "Enabled": false,
+      "Endpoints": []
+    },
+    "Shutdown": {
+      "DrainSeconds": 5
+    },
+    "Compression": {
+      "Enabled": true,
+      "EnableForHttps": true,
+      "MinimumBodyBytes": 1024,
+      "Level": "Fastest",
+      "MimeTypes": [
+        "text/plain",
+        "text/css",
+        "text/html",
+        "text/xml",
+        "text/json",
+        "text/javascript",
+        "text/markdown",
+        "text/csv",
+        "application/json",
+        "application/xml",
+        "application/ld+json",
+        "application/manifest+json",
+        "application/problem+json",
+        "application/javascript",
+        "application/x-javascript",
+        "application/xhtml+xml",
+        "application/wasm",
+        "image/svg+xml",
+        "application/rtf"
+      ]
+    },
+    "Admin": {
+      "Enabled": true,
+      "Path": "/admin/status",
+      "ReloadEnabled": false,
+      "ReloadPath": "/admin/reload"
+    },
+    "SecurityHeaders": {
+      "Enabled": true,
+      "XFrameOptions": "SAMEORIGIN",
+      "XContentTypeOptions": "nosniff",
+      "ReferrerPolicy": "strict-origin-when-cross-origin",
+      "ContentSecurityPolicy": "",
+      "XPermittedCrossDomainPolicies": "none"
+    },
+    "Metrics": {
+      "Enabled": true,
+      "MetricsPath": "/metrics",
+      "HealthPath": "/health",
+      "IncludePathLabels": true,
+      "MaxPathLabels": 1000
+    },
+    "LocationRewrite": {
+      "Enabled": false,
+      "UseRequestHostAsPublic": true,
+      "Rules": []
+    },
+    "ProxyLogging": {
+      "Enabled": true,
+      "MaxBodyBytes": 65536,
+      "LogRequestHeaders": false,
+      "LogRequestBody": false,
+      "LogResponseBody": false,
+      "IgnoreStatusCodes": [],
+      "Json": false,
+      "BodyLogRules": []
+    },
+    "NginxAccessLog": {
+      "Enabled": false,
+      "Format": "combined",
+      "Path": "logs/access.log",
+      "MaxFileBytes": 10485760,
+      "RetainedFiles": 5,
+      "IgnoreStatusCodes": [],
+      "IncludeCorrelationId": false
+    },
+    "CorrelationId": {
+      "Enabled": true,
+      "HeaderName": "X-Request-ID",
+      "EchoResponseHeader": true,
+      "TrustIncoming": true
+    },
+    "ConcurrencyLimit": {
+      "Enabled": false,
+      "MaxConcurrent": 100,
+      "WaitEnabled": false,
+      "MaxWaitMs": 1000,
+      "StatusCode": 503
+    }
+  }
+}

@@ -123,6 +123,16 @@ static async Task<WorkerResult> RunRequestWorkerAsync(HttpClient client, BenchOp
         {
             var n = seq++;
             var url = options.Url;
+            if (options.PathPool > 0)
+            {
+                // 在 URL 第一段之前插入随机前缀：网关的 IncludePathLabels 按"路径第一段"建 key，
+                // 这是唯一能逼出 path label 表增长的手段（query 参数不影响 path）。
+                // 形如 http://host/api/echo -> http://host/r123/api/echo。
+                var schemeEnd = url.IndexOf("://", StringComparison.Ordinal) + 3;
+                var pathStart = url.IndexOf('/', schemeEnd);
+                if (pathStart < 0) { url += "/"; pathStart = url.Length - 1; }
+                url = url[..pathStart] + "/r" + (n % options.PathPool).ToString(CultureInfo.InvariantCulture) + url[pathStart..];
+            }
             if (options.QueryPool > 0)
             {
                 url = url + (hasQuery ? "&" : "?") + "k=" + (n % options.QueryPool).ToString(CultureInfo.InvariantCulture);
@@ -369,6 +379,8 @@ internal sealed class BenchOptions
     public Int32 XffBase { get; private set; }
     /// <summary>在 URL 后追加循环变化的 k 参数（0=不加），用于制造大量不同缓存键、逼出缓存淘汰。</summary>
     public Int32 QueryPool { get; private set; }
+    /// <summary>在 URL 第一段插入循环变化的前缀（0=不加），用于逼出 Metrics 的 path label 表增长。</summary>
+    public Int32 PathPool { get; private set; }
     /// <summary>强制 HTTP/2（严格协商，失败即报错，不静默降级到 1.1）。需配 https URL。</summary>
     public Boolean UseHttp2 { get; private set; }
     /// <summary>跳过证书链校验，用于自签名证书的 TLS 压测（握手与加解密仍全程执行）。</summary>
@@ -412,6 +424,7 @@ internal sealed class BenchOptions
                 case "--xff-pool" when value is not null: options.XffPool = Math.Max(0, Int32.Parse(value)); i++; break;
                 case "--xff-base" when value is not null: options.XffBase = Math.Max(0, Int32.Parse(value)); i++; break;
                 case "--query-pool" when value is not null: options.QueryPool = Math.Max(0, Int32.Parse(value)); i++; break;
+                case "--path-pool" when value is not null: options.PathPool = Math.Max(0, Int32.Parse(value)); i++; break;
                 case "--http2": options.UseHttp2 = true; break;
                 case "--insecure": options.Insecure = true; break;
                 case "--connections" when value is not null: options.Connections = Math.Max(1, Int32.Parse(value)); i++; break;
@@ -478,6 +491,7 @@ internal sealed class BenchOptions
           --xff-pool <n>      每请求伪造 X-Forwarded-For，取值循环覆盖 n 个不同 IP（长稳压测用：
                               把 per-IP 限流分桶打满并逼出空闲回收；网关只信任本机来的 XFF）
           --query-pool <n>    在 URL 后追加循环变化的 k 参数（长稳压测用：制造 n 个缓存键、逼出缓存淘汰）
+          --path-pool <n>     在 URL 第一段前插入循环前缀（制造 n 个不同 path label，逼出指标表增长）
           --xff-base <n>      XFF 序号偏移，两段负载用不同 base 可验证"上一批 IP 的桶会被空闲回收"
           --http2             强制 HTTP/2（严格协商，失败即报错而不是静默降级）。需配 https:// 地址
           --insecure          跳过证书链校验，用于自签名证书的 TLS 压测（握手与加解密照跑）

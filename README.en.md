@@ -308,7 +308,9 @@ DotNet.Yarp.Reverse.Proxy.Gateway/   # Repo root (local work dir may be named Do
 │   ├── tls-benchmark.ps1                 # TLS / HTTP2 benchmark: self-signed cert, dual endpoints, CPU too
 │   ├── ws-benchmark.ps1                  # WebSocket benchmark: round-trip latency, handshake rate, per-connection memory
 │   ├── grpc-benchmark.ps1                # gRPC benchmark: hand-written stubs, real h2 trailers, status-source assertions
+│   ├── pathlabels-benchmark.ps1          # Path-label cardinality soak: label growth, /metrics size and scrape cost
 │   ├── soak.appsettings.json             # Soak config (cache and per-IP buckets on, to force eviction)
+│   ├── pathlabels.appsettings.json       # Path-label test config (IncludePathLabels + MaxPathLabels)
 │   ├── grpc.appsettings.json             # gRPC config (8080 h2c + 8081 HTTP/1.1 dual endpoints)
 │   ├── echo_backend.py                   # Smoke backend (web cluster)
 │   ├── smoke_api_5101.py                 # Smoke backend (api cluster, retry-chain test)
@@ -460,6 +462,7 @@ Example:
 | `Metrics:MetricsPath` | `/metrics` | Prometheus text metrics path |
 | `Metrics:HealthPath` | `/health` | Liveness probe path |
 | `Metrics:IncludePathLabels` | `false` | Add path-prefix labels (high cardinality, off by default) |
+| `Metrics:MaxPathLabels` | `1000` | Cap on path labels; new prefixes go to `path="other"` past the cap, so scanners cannot bloat `/metrics` into tens of MB |
 | `HttpTimeout:Enabled` | `true` | Enable upstream connect timeout |
 | `HttpTimeout:ConnectSeconds` | `10` | TCP connect timeout to backend (s); per-request activity timeout via cluster `HttpRequest.ActivityTimeout` |
 | `Admin:Enabled` | `true` | Enable admin endpoints |
@@ -528,7 +531,8 @@ Prometheus text format (pure BCL `Interlocked` counters, no third-party NuGet):
 | Circuit breaker | `gateway_circuit_rejected_total` / `gateway_circuit_failures_total` / `gateway_circuit_successes_total` / `gateway_circuit_breaker_state{bucket="..."}` | Fast failures, downstream failures/successes, and per-bucket state `0=Closed / 1=Open / 2=HalfOpen` |
 | Cache | `gateway_cache_hits_total` / `gateway_cache_misses_total` / `gateway_cache_stored_total` / `gateway_cache_bypassed_total` | Hits, misses, writes, policy bypasses (like `proxy_cache`) |
 | Retry | `gateway_retry_requests_total` / `gateway_retry_attempts_total` / `gateway_retry_exhausted_total` / `gateway_retry_failed_total` | Retry-eligible requests, extra attempts, exhausted budgets, final failures |
-| Path distribution | `gateway_requests_by_path{path="..."}` | Emitted only when `Metrics:IncludePathLabels=true`; grouped by first path segment (watch cardinality) |
+| Path distribution | `gateway_requests_by_path{path="..."}` | Emitted only when `Metrics:IncludePathLabels=true`; grouped by first path segment, capped by `MaxPathLabels` with overflow in `path="other"` |
+| Path-label scale | `gateway_metrics_path_labels` / `gateway_metrics_path_labels_overflow_total` | Current label count / cumulative requests attributed to `other` after hitting the cap |
 
 Baseline traffic metrics are `gateway_requests_total`, `gateway_requests_inflight`,
 `gateway_request_duration_ms_total`, and `gateway_request_duration_ms_max` (counters end in

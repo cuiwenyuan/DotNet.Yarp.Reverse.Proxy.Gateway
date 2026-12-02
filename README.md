@@ -288,7 +288,9 @@ DotNet.Yarp.Reverse.Proxy.Gateway/   # 仓库根（本地工作目录名可能�
 │   ├── tls-benchmark.ps1                 # TLS / HTTP2 压测：自签证书 + 双端点，比明文/TLS/h2 与 CPU
 │   ├── ws-benchmark.ps1                  # WebSocket 压测：往返延迟、握手速率、每连接内存
 │   ├── grpc-benchmark.ps1                # gRPC 压测：手写 stub + 真 h2 trailer，断言状态码来源
+│   ├── pathlabels-benchmark.ps1          # 路径标签基数长稳：标签表增长、/metrics 体积与抓取耗时
 │   ├── soak.appsettings.json             # 长稳专用配置（打开缓存与限流分桶，逼出淘汰路径）
+│   ├── pathlabels.appsettings.json       # 路径标签专项配置（IncludePathLabels + MaxPathLabels）
 │   ├── grpc.appsettings.json             # gRPC 专用配置（8080 h2c + 8081 HTTP/1.1 双端点）
 │   ├── echo_backend.py                   # 冒烟后端（web 集群）
 │   ├── smoke_api_5101.py                 # 冒烟后端（api 集群，重试链路验证）
@@ -440,6 +442,7 @@ DotNet.Yarp.Reverse.Proxy.Gateway/   # 仓库根（本地工作目录名可能�
 | `Metrics:MetricsPath` | `/metrics` | Prometheus 文本指标路径 |
 | `Metrics:HealthPath` | `/health` | 存活探针路径 |
 | `Metrics:IncludePathLabels` | `false` | 是否按路径前缀打标（高基数，默认关） |
+| `Metrics:MaxPathLabels` | `1000` | 路径标签上限；超出后新前缀归入 `path="other"`，总量不丢，防止扫描器把 `/metrics` 撑到几十 MB |
 | `HttpTimeout:Enabled` | `true` | 是否启用上游连接超时 |
 | `HttpTimeout:ConnectSeconds` | `10` | 到后端 TCP 连接超时（秒）；单请求活动超时用集群 `HttpRequest.ActivityTimeout` |
 | `Admin:Enabled` | `true` | 是否启用管理端点 |
@@ -507,7 +510,8 @@ DotNet.Yarp.Reverse.Proxy.Gateway/   # 仓库根（本地工作目录名可能�
 | 熔断 | `gateway_circuit_rejected_total` / `gateway_circuit_failures_total` / `gateway_circuit_successes_total` / `gateway_circuit_breaker_state{bucket="..."}` | 快速失败、下游成败计数；分桶状态 `0=Closed / 1=Open / 2=HalfOpen` |
 | 缓存 | `gateway_cache_hits_total` / `gateway_cache_misses_total` / `gateway_cache_stored_total` / `gateway_cache_bypassed_total` | 命中、未命中、写入、策略绕过次数（对应 `proxy_cache`） |
 | 重试 | `gateway_retry_requests_total` / `gateway_retry_attempts_total` / `gateway_retry_exhausted_total` / `gateway_retry_failed_total` | 有资格重试的请求、额外尝试次数、预算耗尽、最终失败 |
-| 路径分布 | `gateway_requests_by_path{path="..."}` | 仅在 `Metrics:IncludePathLabels=true` 时输出，按路径首段聚合，注意基数 |
+| 路径分布 | `gateway_requests_by_path{path="..."}` | 仅在 `Metrics:IncludePathLabels=true` 时输出，按路径首段聚合；受 `MaxPathLabels` 限制，超出归入 `path="other"` |
+| 路径标签规模 | `gateway_metrics_path_labels` / `gateway_metrics_path_labels_overflow_total` | 当前标签数 / 因达到上限而归入 other 的累计请求数 |
 
 基础流量指标为 `gateway_requests_total`、`gateway_requests_inflight`、`gateway_request_duration_ms_total`、`gateway_request_duration_ms_max`（counter 以 `_total` 结尾，符合 Prometheus 规范）。熔断分桶有硬上限 512，超限路径归入 `__overflow__` 桶并按 30 分钟空闲回收，避免任意 URL 前缀导致无界增长。
 

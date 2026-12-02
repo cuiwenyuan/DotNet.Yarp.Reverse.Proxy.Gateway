@@ -25,7 +25,12 @@ public sealed class GatewayMetrics
     private const int StatusCodeRange = 600;
     private readonly long[] _statusCounts = new long[StatusCodeRange];
     private long _statusOther;
-    private readonly ConcurrentDictionary<string, long> _pathCounts = new();    private readonly bool _includePathLabels;
+    private readonly ConcurrentDictionary<string, long> _pathCounts = new();
+    private readonly bool _includePathLabels;
+    private readonly int _maxPathLabels;
+    /// <summary>超出上限后归入 other 的请求数：证明"总数没丢，只是不再细分"。</summary>
+    private long _pathOverflow;
+    private const string PathLabelOther = "other";
 
     private long _rateLimitAllowed;
     private long _rateLimitRejected;
@@ -61,6 +66,8 @@ public sealed class GatewayMetrics
         RateLimitState? rateLimitState = null)
     {
         _includePathLabels = options.IncludePathLabels;
+        // 0/负值不是"无限"，而是配置写错；夹到至少 1 个标签，避免 /metrics 被无界标签表拖死。
+        _maxPathLabels = Math.Max(1, options.MaxPathLabels);
         _concurrencyState = concurrencyState;
         _circuitRegistry = circuitRegistry;
         _rateLimitState = rateLimitState;
@@ -91,9 +98,23 @@ public sealed class GatewayMetrics
         if (_includePathLabels)
         {
             var prefix = GetPathPrefix(path);
+            // 先查再写：已知前缀 Hot 路径只多一次 TryGetValue，避免每次都构造委托。
+            // 表满后新前缀归入 other（与状态码越界同构），不淘汰也不让表无界增长；
+            // 并发下可能短暂超过上限几个条目，与 MaxIpBuckets 一样是近似约束。
+            if (!_pathCounts.TryGetValue(prefix, out _) && _pathCounts.Count >= _maxPathLabels)
+            {
+                Interlocked.Increment(ref _pathOverflow);
+                prefix = PathLabelOther;
+            }
             _pathCounts.AddOrUpdate(prefix, 1, (_, c) => c + 1);
         }
     }
+
+    /// <summary>当前路径标签数（含 other 桶）；受 MaxPathLabels 近似约束。</summary>
+    public int PathLabelCount => _pathCounts.Count;
+
+    /// <summary>因标签表已满而归入 other 的累计请求数。</summary>
+    public long PathLabelOverflow => Interlocked.Read(ref _pathOverflow);
 
     public void RecordRateLimitAllowed() => Interlocked.Increment(ref _rateLimitAllowed);
 
@@ -236,6 +257,13 @@ public sealed class GatewayMetrics
 
         if (_includePathLabels)
         {
+            // 条数放在逐条明细之前：长稳采样只读这一个数字，不必把几十 MB 的路径明细抓下来。
+            AppendGauge(sb, "gateway_metrics_path_labels",
+                "Current number of path labels tracked by the metrics collector.",
+                _pathCounts.Count);
+            AppendCounter(sb, "gateway_metrics_path_labels_overflow_total",
+                "Requests attributed to path=\"other\" because the label cap was reached.",
+                Interlocked.Read(ref _pathOverflow));
             sb.Append("# HELP gateway_requests_by_path Requests by path prefix.\n");
             sb.Append("# TYPE gateway_requests_by_path counter\n");
             foreach (var kv in _pathCounts.OrderBy(k => k.Key))

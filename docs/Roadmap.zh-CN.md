@@ -117,7 +117,8 @@ S3 视压测环境而定。
 | **TLS / HTTP2（已完成 2026-12-01）** | 新增 `scripts/tls-benchmark.ps1`（自签证书 + 同一进程双端点）；`GatewayBench` 加 `--http2` / `--insecure` / `--connections`，并记录实际协商版本 | 实测：TLS 掉 12.3% 吞吐、CPU 几乎不动；HTTP/2 补回至明文 98.5%；**单连接承载 32 路并发**与 32 连接持平（差 0.8%）；1MB 文件 1,306 MB/s |
 | **WebSocket（已完成 2026-12-01）** | 后端 `/ws` 回声端点、客户端 `--mode ws`、`scripts/ws-benchmark.ps1`；测往返延迟、升级握手速率、每连接内存 | 往返 P99 2.19 ms（HTTP 2.12 ms）、每消息 +0.59 ms；握手 1,725 conn/s；每连接约 46 KB + 2 句柄（1 万连接 ≈ 450 MB）。**网关不是瓶颈，单客户端进程先饱和（63k msg/s）** |
 | **gRPC（已完成 2026-12-01）** | 手写 gRPC stub（真 protobuf 帧 + HTTP/2 trailer，零新增 NuGet）；`GatewayBench` 加 `--mode grpc`，`GatewayBenchBackend` 加四条 gRPC 方法；`scripts/grpc-benchmark.ps1`；`Gateway:Tls.Endpoints[].Protocols` 支持 h2c | 一元：直连 102,813 vs 网关 35,835 rpc/s（34.9%）、P50 +0.557 ms；单连接 32 路 = 多连接 97.6%；服务端流 328k msg/s、双向流 166k msg/s；1MB 243.1 MB/s；`grpc-status` 与 trailers-only 错误全数透传。见[性能基线第 8 节](Performance-Baseline.zh-CN.md#8-grpc手写协议-stub-下的-h2-多路复用与-trailer2026-12-01) |
-| **性能空白（仍已知未覆盖）** | 真实 SCM 服务形态压测、`Metrics.IncludePathLabels` 的路径表增长 | 见下节"待评估"；都不在 P0–P2 范围内，属"从没测过"而非"没做完" |
+| **路径标签基数（已完成 2026-12-02）** | 新增 `Metrics.MaxPathLabels`（默认 1000）与 `gateway_metrics_path_labels{,_overflow_total}`；`scripts/pathlabels-benchmark.ps1` + `pathlabels.appsettings.json` | 修复前 100 万标签 → `/metrics` 42.84 MB / 抓取 150 秒；修复后稳定 1002 个标签、0.07 MB / 300 ms，见[性能基线第 5.5 节](Performance-Baseline.zh-CN.md#55-路径标签基数一个真实的无界增长点2026-12-02) |
+| **性能空白（仍已知未覆盖）** | 真实 SCM 服务形态压测 | 见下节"待评估"；不在 P0–P2 范围内，属"从没测过"而非"没做完" |
 
 ## 3. 待评估（有想法，未定）
 
