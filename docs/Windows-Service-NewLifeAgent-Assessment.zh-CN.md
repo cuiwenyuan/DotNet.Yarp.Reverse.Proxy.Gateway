@@ -54,8 +54,8 @@
 
 | 项 | 事实 | 对本项目的意义 |
 | --- | --- | --- |
-| 包 ID / 版本 | `NewLife.Agent` **10.18.2026.1024** | 与项目 `VersionPrefix 1.1` 的发版节奏同源（年.MDD） |
-| 依赖 | **仅** `NewLife.Core` **12.0.2026.1024** | **与项目当前使用的 NewLife.Core 版本完全一致** → 升级/降级零漂移、零冲突 |
+| 包 ID / 版本 | `NewLife.Agent` **10.18.2026.1024**（评估时） | 与项目 `VersionPrefix 1.1` 的发版节奏同源（年.MDD） |
+| 依赖 | **仅** `NewLife.Core` **12.0.2026.1024**（评估时） | **评估时与项目版本完全一致（2026-12-02 已整体升级，见顶部说明）** → 升级/降级零漂移、零冲突 |
 | 目标框架 | `net40;net45;net461;netstandard2.0;2.1;net6.0;net7.0;net8.0;net9.0;net10.0` | 三目标 `net6.0;net8.0;net10.0` **全覆盖**，无需条件编译 |
 | 许可 | MIT | 商用无约束 |
 | 传递依赖数 | 0（除 NewLife.Core） | 不引入额外供应链风险 |
@@ -63,11 +63,11 @@
 实测依赖解析（PoC，`net10.0`）：
 
 ```
-顶级包      NewLife.Agent  10.18.2026.1024
-可传递的包   NewLife.Core   12.0.2026.1024     ← 与主项目同版本
+顶级包      NewLife.Agent  10.18.2026.1024   （评估时版本）
+可传递的包   NewLife.Core   12.0.2026.1024     ← 与主项目同版本（评估时）
 ```
 
-**关键结论**：这是「加包摩擦最小」的一种情况——**只是多了一个 1MB 的托管程序集，不会动你已经调好的 NewLife.Core 版本**。如果把 `PackageReference` 只加在 `Web` 项目，`Core` 项目仍保持「YARP + NewLife.Core」两个包，治理内核的可移植性不受影响。
+**关键结论（评估时；2026-12-02 已整体升级）**：这是「加包摩擦最小」的一种情况——**只是多了一个 1MB 的托管程序集，不会动你已经调好的 NewLife.Core 版本**。如果把 `PackageReference` 只加在 `Web` 项目，`Core` 项目仍保持「YARP + NewLife.Core」两个包，治理内核的可移植性不受影响。
 
 ### 2.2 内置命令（与现有 CLI 是否冲突）
 
@@ -432,7 +432,7 @@ Agent 的命令工厂用反射扫描并分发命令。现有 `-t`（`--test-conf
 
 ```csharp
 // PoC.csproj: Sdk=Microsoft.NET.Sdk.Web, TargetFrameworks=net6.0;net8.0;net10.0
-// PackageReference: NewLife.Agent 10.18.2026.1024
+// PackageReference: NewLife.Agent 10.18.2026.1024（评估时版本，现已升级）
 
 public static class GatewayHost
 {

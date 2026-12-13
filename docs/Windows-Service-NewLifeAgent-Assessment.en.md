@@ -57,8 +57,8 @@ Three layers of evidence, to avoid an "architecture-on-paper" result:
 
 | Item | Fact | Implication |
 | --- | --- | --- |
-| Id / version | `NewLife.Agent` **10.18.2026.1024** | Same versioning rhythm as the project (`year.MDD`) |
-| Dependencies | **only** `NewLife.Core` **12.0.2026.1024** | **Exactly the version already in use** → no upgrade/downgrade drift |
+| Id / version | `NewLife.Agent` **10.18.2026.1024** (at assessment time) | Same versioning rhythm as the project (`year.MDD`) |
+| Dependencies | **only** `NewLife.Core` **12.0.2026.1024** (at assessment time) | **Exactly the version in use then (upgraded 2026-12-02; see top note)** → no upgrade/downgrade drift |
 | Target frameworks | `net40;net45;net461;netstandard2.0;2.1;net6.0;net7.0;net8.0;net9.0;net10.0` | Covers `net6.0;net8.0;net10.0` with no conditional compilation |
 | License | MIT | No commercial constraint |
 | Transitive packages | 0 (besides NewLife.Core) | No extra supply-chain surface |
@@ -66,11 +66,11 @@ Three layers of evidence, to avoid an "architecture-on-paper" result:
 Actual resolution in the PoC (`net10.0`):
 
 ```
-Top-level     NewLife.Agent  10.18.2026.1024
-Transitive    NewLife.Core   12.0.2026.1024     ← same as the main project
+Top-level     NewLife.Agent  10.18.2026.1024   (assessment-time version)
+Transitive    NewLife.Core   12.0.2026.1024     ← same as the main project at that time
 ```
 
-**Key point**: this is the lowest-friction way to add a package — one extra ~1 MB managed assembly, and **your carefully pinned NewLife.Core version does not move**. Adding the `PackageReference` only to the `Web` project keeps `Core` at "YARP + NewLife.Core", so the governance kernel stays portable.
+**Key point (at assessment time; upgraded 2026-12-02)**: this is the lowest-friction way to add a package — one extra ~1 MB managed assembly, and **your carefully pinned NewLife.Core version does not move**. Adding the `PackageReference` only to the `Web` project keeps `Core` at "YARP + NewLife.Core", so the governance kernel stays portable.
 
 ### 2.2 Built-in commands (CLI conflict check)
 
@@ -399,7 +399,7 @@ If approved, four independent, individually reversible steps:
 
 ```csharp
 // PoC.csproj: Sdk=Microsoft.NET.Sdk.Web, TargetFrameworks=net6.0;net8.0;net10.0
-// PackageReference: NewLife.Agent 10.18.2026.1024
+// PackageReference: NewLife.Agent 10.18.2026.1024 (assessment-time version; now upgraded)
 
 public static class GatewayHost
 {
