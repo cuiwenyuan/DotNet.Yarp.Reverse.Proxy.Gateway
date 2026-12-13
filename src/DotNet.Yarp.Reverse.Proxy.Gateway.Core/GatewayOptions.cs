@@ -483,4 +483,43 @@ public class AdminOptions
 
     /// <summary>配置热重载端点路径，默认 /admin/reload。</summary>
     public string ReloadPath { get; set; } = "/admin/reload";
+
+    /// <summary>
+    /// 配置快照 / 回滚 / 审计。默认开启：每次成功热重载前留档上一版已生效配置，
+    /// 校验拦截时只记审计。快照正文是配置副本（可能含敏感项），务必按配置文件同等等级保护目录。
+    /// </summary>
+    public ConfigAuditOptions ConfigAudit { get; set; } = new();
+
+    /// <summary>配置审计相关管理端点是否随 Admin 一起启用（仍各自要求 localhost）。默认 true。</summary>
+    public bool ConfigAuditEndpointsEnabled { get; set; } = true;
+
+    /// <summary>快照列表端点路径，默认 /admin/snapshots。</summary>
+    public string SnapshotsPath { get; set; } = "/admin/snapshots";
+
+    /// <summary>审计记录端点路径，默认 /admin/audit。</summary>
+    public string AuditPath { get; set; } = "/admin/audit";
+
+    /// <summary>回滚端点路径（POST，仅 localhost），默认 /admin/rollback。</summary>
+    public string RollbackPath { get; set; } = "/admin/rollback";
+}
+
+/// <summary>配置快照 / 回滚审计选项（Admin:ConfigAudit）。</summary>
+public class ConfigAuditOptions
+{
+    /// <summary>是否启用快照与审计。默认 true。</summary>
+    public bool Enabled { get; set; } = true;
+
+    /// <summary>
+    /// 快照目录。留空 = 配置文件同目录下的 .gateway-snapshots；可给绝对路径或相对配置文件目录的路径。
+    /// </summary>
+    public string? Directory { get; set; }
+
+    /// <summary>最多保留的快照份数，默认 10，硬上限 100。</summary>
+    public int MaxSnapshots { get; set; } = 10;
+
+    /// <summary>审计日志最多保留的行数，默认 500，硬上限 2000。</summary>
+    public int MaxAuditEntries { get; set; } = 500;
+
+    /// <summary>单条审计里最多保留的 diff 行数，默认 50。</summary>
+    public int MaxDiffLines { get; set; } = 50;
 }

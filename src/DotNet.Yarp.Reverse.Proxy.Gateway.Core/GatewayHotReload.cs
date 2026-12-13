@@ -33,6 +33,7 @@ public sealed class GatewayHotReload : IDisposable
     private readonly CircuitBreakerRegistry _circuitRegistry;
     private readonly Func<string, (bool ok, string? error)> _validate;
     private readonly string _configPath;
+    private readonly ConfigSnapshotStore _snapshots;
     private readonly object _sentinel;                    // 仅用于触发 watcher，值不用
 
     private int _applying;                                 // 并发进入短路（watcher / 轮询 / 手动）
@@ -68,6 +69,9 @@ public sealed class GatewayHotReload : IDisposable
     /// <summary>最近一次失败原因；null 表示当前无错误。</summary>
     public string? LastError => Volatile.Read(ref _status).LastError;
 
+    /// <summary>配置快照 / 审计存储，供管理端点列出与回滚。</summary>
+    public ConfigSnapshotStore Snapshots => _snapshots;
+
     public GatewayHotReload(
         string configPath,
         GatewayOptions shared,
@@ -75,7 +79,8 @@ public sealed class GatewayHotReload : IDisposable
         IpFilterState ipFilterState,
         ConcurrencyLimitState concurrencyState,
         CircuitBreakerRegistry circuitRegistry,
-        Func<string, (bool ok, string? error)> validate)
+        Func<string, (bool ok, string? error)> validate,
+        ConfigSnapshotStore? snapshots = null)
     {
         _configPath = configPath;
         _shared = shared;
@@ -84,6 +89,17 @@ public sealed class GatewayHotReload : IDisposable
         _concurrencyState = concurrencyState;
         _circuitRegistry = circuitRegistry;
         _validate = validate;
+        _snapshots = snapshots ?? new ConfigSnapshotStore(configPath);
+
+        // 启动时的配置已通过预检，作为基线快照留档（回滚锚点）。
+        try
+        {
+            _snapshots.Initialize(File.ReadAllText(configPath));
+        }
+        catch (Exception ex)
+        {
+            GatewayLogger.Warn($"配置快照基线初始化失败（不影响热重载）：{ex.Message}");
+        }
 
         _provider = JsonConfigProvider.LoadAppSettings(configPath);
 
@@ -116,6 +132,67 @@ public sealed class GatewayHotReload : IDisposable
     /// </summary>
     public bool Reload(out string? error) => ReloadCore(fromFileWatch: false, out error);
 
+    /// <summary>
+    /// 回滚到指定快照。顺序：读取快照 → 用同一校验闸门验证候选内容 → 原子替换配置文件 → 走标准 Reload。
+    /// 校验不过绝不写盘；写盘采用同目录临时文件 + File.Move(overwrite) 保证原子性。
+    /// </summary>
+    public bool Rollback(string snapshotId, string actor, out string? error)
+    {
+        error = null;
+        if (!_snapshots.TryReadSnapshot(snapshotId, out var content, out var readError))
+        {
+            error = readError;
+            return false;
+        }
+
+        string? candidatePath = null;
+        try
+        {
+            // 1) 先写候选文件，用与 --test-config / 热重载完全相同的闸门校验。
+            candidatePath = _snapshots.WriteCandidate(content);
+            var (ok, validateError) = _validate(candidatePath);
+            if (!ok)
+            {
+                error = "回滚候选未通过校验闸门：" + (validateError ?? "配置校验失败");
+                _snapshots.RecordBlocked("rollback", actor, error);
+                return false;
+            }
+
+            // 2) 写回原路径：同目录临时文件 + 原子替换，避免半截文件被 watcher 读到。
+            var temp = _configPath + ".rollback-" + Guid.NewGuid().ToString("N") + ".tmp";
+            try
+            {
+                File.WriteAllText(temp, content, new System.Text.UTF8Encoding(false));
+                File.Move(temp, _configPath, overwrite: true);
+            }
+            finally
+            {
+                try { if (File.Exists(temp)) File.Delete(temp); } catch { /* 清理失败不影响结果 */ }
+            }
+
+            // 3) 走既有闸门重载（强制重读 + 指纹复核 + 原子发布），并留审计。
+            if (!ReloadCore(fromFileWatch: false, out error))
+            {
+                _snapshots.RecordBlocked("rollback", actor, error ?? "回滚后重载失败");
+                return false;
+            }
+
+            _snapshots.RecordRollback(snapshotId, actor, "已回滚至 " + snapshotId);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            error = ex.Message;
+            _snapshots.RecordBlocked("rollback", actor, "回滚异常：" + ex.Message);
+            GatewayLogger.Error("配置回滚失败", ex);
+            return false;
+        }
+        finally
+        {
+            if (candidatePath is not null) _snapshots.DeleteCandidate(candidatePath);
+        }
+    }
+
     private bool ReloadCore(bool fromFileWatch) => ReloadCore(fromFileWatch, out _);
 
     private bool ReloadCore(bool fromFileWatch, out string? error)
@@ -144,6 +221,7 @@ public sealed class GatewayHotReload : IDisposable
                     Volatile.Read(ref _status).LastReloadAtUtc, attemptedAt, message,
                     Volatile.Read(ref _status).AppliedVersion));
                 error = message;
+                _snapshots.RecordBlocked(fromFileWatch ? "file-watch" : "manual", "system", message);
                 GatewayLogger.Warn($"配置热重载被校验闸门拦截，已保留旧配置：{message}");
                 return false;
             }
@@ -191,6 +269,18 @@ public sealed class GatewayHotReload : IDisposable
                 _concurrencyState.ApplyOptions(fresh.ConcurrencyLimit);
                 _circuitRegistry.ApplyOptions(fresh.CircuitBreaker);
 
+                // 应用成功后才提交上一版快照：从磁盘读到的新内容作为新版本，
+                // store 内部保存的"当前生效内容"作为被归档的上一版。
+                try
+                {
+                    _snapshots.RecordChange(File.ReadAllText(_configPath),
+                        fromFileWatch ? "file-watch" : "manual", "system");
+                }
+                catch (Exception snapEx)
+                {
+                    GatewayLogger.Warn($"配置快照留档失败（不影响已生效的热重载）：{snapEx.Message}");
+                }
+
                 Interlocked.Increment(ref _reloadCount);
                 Volatile.Write(ref _status, new ReloadStatus(
                     DateTime.UtcNow, attemptedAt, null, after));
@@ -209,6 +299,7 @@ public sealed class GatewayHotReload : IDisposable
             error = ex.Message;
             Volatile.Write(ref _status, new ReloadStatus(
                 previous.LastReloadAtUtc, DateTime.UtcNow, error, previous.AppliedVersion));
+            _snapshots.RecordBlocked(fromFileWatch ? "file-watch" : "manual", "system", "应用失败：" + ex.Message);
             GatewayLogger.Error("治理配置热重载应用失败，已保留旧配置", ex);
             return false;
         }

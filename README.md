@@ -61,9 +61,9 @@ CI/CD 与日志体系。本项目用**纯 .NET** 实现一套可托管在 IIS �
 | 缓存不可用 | 自研 `ResponseCacheMiddleware` 内存缓存（`proxy_cache` 等价） |
 | 非服务化 | IIS 应用池托管：开机自启、崩溃自动回收重启 |
 | 端口被占用 / 与 IIS 抢 443 | 网关即 IIS 托管，不存在 nginx 与 IIS 抢端口的场景；443 绑定由 IIS 统一管理、冲突可视化 |
-| 配置易错 | `--test-config` 预检（等价 `nginx -t`）+ `POST /admin/reload` 在线热重载 |
+| 配置易错 | `--test-config` 预检（等价 `nginx -t`）+ `POST /admin/reload` 在线热重载 + 每次重载前自动留档、可一键回滚、diff 审计 |
 | 无内置监控 | `/metrics`（Prometheus）+ `/health` + `/admin/status` + `/admin` 只读状态页 |
-| 无管理 API | `/admin/status` + `/admin/reload` 管理端点 + `/admin` 人可读状态页 |
+| 无管理 API | `/admin/status` + `/admin/reload` + 快照/审计/回滚端点 + `/admin` 人可读状态页 |
 | 生态割裂 | 纯 .NET：与 CI/CD、密钥库、日志体系同生态 |
 
 ## 2. 功能特性
@@ -88,7 +88,7 @@ CI/CD 与日志体系。本项目用**纯 .NET** 实现一套可托管在 IIS �
 | 响应缓存 | 内存缓存 GET/HEAD 200 响应（TTL 可配） | `proxy_cache` |
 | 安全响应头 | X-Frame-Options / nosniff / CSP / Referrer-Policy 等 | SecurityHeaders 插件 |
 | 监控指标 | `/metrics`（Prometheus 文本：请求量/耗时/状态码 + 限流/并发/熔断/缓存/重试治理指标）+ `/health` 存活探针 | `stub_status` |
-| 管理状态端点 | `/admin`（只读状态页）+ `/admin/status`（JSON 摘要）+ `POST /admin/reload`（localhost 热重载治理配置） | nginx plus API |
+| 管理状态端点 | `/admin`（只读状态页）+ `/admin/status`（JSON 摘要）+ `POST /admin/reload`（localhost 热重载）+ `/admin/snapshots`、`/admin/audit`、`POST /admin/rollback`（配置快照/审计/回滚） | nginx plus API |
 | 配置预检 | `--test-config` 启动前校验配置（唯一性/地址合法性/transforms 由 YARP 自身校验），失败返回非零退出码 | `nginx -t` |
 | 请求链路 ID | 生成/透传 `X-Request-ID`，贯穿 proxy log、access log 与 XTrace，响应头回写 | `$request_id` / `X-Request-ID` |
 | 上游超时控制 | 连接超时 + 集群 ActivityTimeout | `proxy_connect_timeout` / `proxy_read_timeout` |
@@ -254,8 +254,9 @@ DotNet.Yarp.Reverse.Proxy.Gateway/   # 仓库根（本地工作目录名可能�
 │   │   ├── ResponseCacheMiddleware.cs    # 响应缓存中间件（proxy_cache）
 │   │   ├── SecurityHeadersMiddleware.cs  # 安全响应头中间件
 │   │   ├── GatewayMetrics.cs             # 监控指标采集器 + /metrics /health 中间件
-│   │   ├── AdminStatusMiddleware.cs      # 管理端点（/admin 状态页 + /admin/status + POST /admin/reload）
+│   │   ├── AdminStatusMiddleware.cs      # 管理端点（/admin 状态页 + /admin/status + reload/snapshots/audit/rollback）
 │   │   ├── AdminDashboard.cs             # 只读状态页 HTML（内联 CSS/JS，浏览器轮询 status）
+│   │   ├── ConfigSnapshotStore.cs        # 配置快照/回滚/审计存储（纯 BCL，SHA 防篡改 + 容量硬上限）
 │   │   ├── Logging/
 │   │   │   ├── XTraceLoggerAdapter.cs    # NewLife XTrace -> ILoggerFactory
 │   │   │   ├── NewLifeFileLoggerProvider.cs  # 文件日志 provider
@@ -456,6 +457,15 @@ DotNet.Yarp.Reverse.Proxy.Gateway/   # 仓库根（本地工作目录名可能�
 | `Admin:DashboardPath` | `/admin` | 只读状态页路径 |
 | `Admin:ReloadEnabled` | `true` | 是否启用配置热重载端点（仅 localhost） |
 | `Admin:ReloadPath` | `/admin/reload` | 热重载端点路径（POST，重载 RateLimit / IpFilter） |
+| `Admin:ConfigAuditEndpointsEnabled` | `true` | 是否启用快照/审计/回滚端点（均仅 localhost） |
+| `Admin:SnapshotsPath` | `/admin/snapshots` | 快照列表端点（GET） |
+| `Admin:AuditPath` | `/admin/audit` | 审计记录端点（GET，`?take=1..200`） |
+| `Admin:RollbackPath` | `/admin/rollback` | 回滚端点（POST，body `{"id":"..."}`） |
+| `Admin:ConfigAudit:Enabled` | `true` | 是否启用快照与审计留档 |
+| `Admin:ConfigAudit:Directory` | 空 | 快照目录；空 = 配置文件同目录 `.gateway-snapshots` |
+| `Admin:ConfigAudit:MaxSnapshots` | `10` | 最多保留快照份数（硬上限 100） |
+| `Admin:ConfigAudit:MaxAuditEntries` | `500` | 审计日志最多行数（硬上限 2000） |
+| `Admin:ConfigAudit:MaxDiffLines` | `50` | 单条审计保留的 diff 行数 |
 | `Logging:EventLog:Enabled` | `false` | 是否把 Warning+ 日志写入 Windows 事件查看器（Application 日志） |
 | `Logging:EventLog:Source` | `DotNet.Yarp.Gateway` | 事件查看器里显示的来源名 |
 | `Logging:EventLog:MinLevel` | `Warning` | 写入事件日志的最低级别；非 Windows 自动忽略 |
@@ -548,7 +558,29 @@ DotNet.Yarp.Reverse.Proxy.Gateway/   # 仓库根（本地工作目录名可能�
 - **可观测**：`GET /admin/status` 的 `hotReload` 节点返回 `reloadCount` / `lastReloadAt` / `lastAttemptAt` / `lastError`。
 - **注意**：用"原子替换"方式写文件（如 `sed -i`、部分工具的"先删后写"）会破坏 watcher 句柄，此时依赖 ~40s 定时轮询兜底；用编辑器常规保存（原地写入）可 ≤1s 生效。
 
-### 8.4 nginx 迁移套件
+### 8.4 配置快照 / 回滚 / 审计
+
+每次热重载成功前，自动把**上一版真正生效过的配置**留档，做到"改错了能退回去、谁改了什么可追溯"。纯 BCL 实现，不新增依赖。
+
+- **留档时机**：只在校验闸门通过且状态重建成功后归档上一版；校验被拦截或应用异常只记一条 `blocked` 审计、**不动快照**——所以快照永远是"能跑起来的配置"，回滚不会退到坏版本。启动时也会留一份基线快照作为回滚锚点。
+- **审计内容**：`audit.jsonl` 每条含 `at` / `action`（reload / blocked / rollback）/ `trigger`（file-watch / manual / rollback）/ `actor` / `from` → `to` SHA / `diff`（变更行，如 `~ Gateway:RateLimit:PerMinute  600 -> 999`）。复用 8.3 的同一套 `ConfigValidator` 与 diff 引擎，只比对 `ReverseProxy` 与 `Gateway` 节点。
+- **容量硬上限**：快照最多 `MaxSnapshots`（默认 10）份、审计最多 `MaxAuditEntries`（默认 500）行、单条 diff 最多 `MaxDiffLines`（默认 50）行，杜绝无界增长（与指标路径标签同一治理纪律）。
+- **防篡改**：快照文件名带内容 SHA 前 16 位，读取时重算校验；内容被改或 `../` 路径穿越一律拒绝回滚。
+- **回滚闸门**：`POST /admin/rollback`（仅 localhost）先读快照 → 用**同一校验闸门**验证候选 → 通过才原子替换 `appsettings.json`（同目录临时文件 + `File.Move` overwrite）→ 走标准重载流程；候选非法则拒绝且配置文件不变。
+
+```bash
+# 列出快照（仅本机）
+curl http://127.0.0.1:8080/admin/snapshots
+# 查看最近 50 条审计
+curl "http://127.0.0.1:8080/admin/audit?take=50"
+# 回滚到指定快照（仅本机）
+curl -X POST http://127.0.0.1:8080/admin/rollback -H "Content-Type: application/json" \
+  -d '{"id":"snap-202612130057554728303-78397074C229C578.json"}'
+```
+
+> **安全**：快照正文是 `appsettings.json` 的副本，可能含上游地址、证书路径等敏感项；快照目录（`Admin:ConfigAudit:Directory`）须按配置文件同等等级设 ACL，三个端点均强制 localhost、伪造 `X-Forwarded-For` 无法绕过。需要彻底关闭时设 `Admin:ConfigAudit:Enabled=false` 或 `Admin:ConfigAuditEndpointsEnabled=false`。
+
+### 8.5 nginx 迁移套件
 
 从 nginx 迁移时两个高频痛点——**配置改写**与**日志格式断裂**——由两个纯 BCL 工具解决，不引入任何新依赖。
 

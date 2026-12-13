@@ -67,9 +67,9 @@ and hard to fold into one unified operations system.
 | No caching | Self-built `ResponseCacheMiddleware` in-memory cache (proxy_cache equivalent) |
 | Not a service | IIS app-pool hosting: auto-start on boot, auto-recycle on crash |
 | Port 443 taken / conflicts with IIS | The gateway IS an IIS-hosted app — there is no nginx-vs-IIS port conflict; the 443 binding is managed and visualized by IIS |
-| Fragile configuration | `--test-config` precheck (like `nginx -t`) + `POST /admin/reload` online hot reload |
+| Fragile configuration | `--test-config` precheck (like `nginx -t`) + `POST /admin/reload` online hot reload + auto snapshot before every reload, one-click rollback, diff audit |
 | No monitoring | `/metrics` (Prometheus) + `/health` + `/admin/status` + `/admin` read-only status page |
-| No management API | `/admin/status` + `/admin/reload` admin endpoints + `/admin` human-readable status page |
+| No management API | `/admin/status` + `/admin/reload` + snapshot/audit/rollback endpoints + `/admin` human-readable status page |
 | Ecosystem split | Pure .NET: same ecosystem as CI/CD, secret stores, and logging |
 
 ## 2. Features
@@ -94,7 +94,7 @@ and hard to fold into one unified operations system.
 | Response cache | In-memory cache of GET/HEAD 200 responses (configurable TTL) | `proxy_cache` |
 | Security headers | X-Frame-Options / nosniff / CSP / Referrer-Policy etc. | SecurityHeaders plugin |
 | Metrics endpoint | `/metrics` (Prometheus text: traffic/latency/status + rate-limit/concurrency/circuit/cache/retry governance metrics) + `/health` liveness probe | `stub_status` |
-| Admin endpoints | `/admin` (read-only status page) + `/admin/status` (JSON summary) + `POST /admin/reload` (localhost hot reload of governance config) | nginx plus API |
+| Admin endpoints | `/admin` (read-only status page) + `/admin/status` (JSON summary) + `POST /admin/reload` (localhost hot reload) + `/admin/snapshots`, `/admin/audit`, `POST /admin/rollback` (config snapshot/audit/rollback) | nginx plus API |
 | Config precheck | `--test-config` validates config before startup (uniqueness / address validity / transforms via YARP's own validator), exits non-zero on failure | `nginx -t` |
 | Request correlation ID | Generate / pass through `X-Request-ID` across proxy logs, access logs and XTrace, echoed in response | `$request_id` / `X-Request-ID` |
 | Upstream timeouts | Connect timeout + per-cluster ActivityTimeout | `proxy_connect_timeout` / `proxy_read_timeout` |
@@ -276,8 +276,9 @@ DotNet.Yarp.Reverse.Proxy.Gateway/   # Repo root (local work dir may be named Do
 │   │   ├── ResponseCacheMiddleware.cs    # Response cache middleware (proxy_cache)
 │   │   ├── SecurityHeadersMiddleware.cs  # Security response headers middleware
 │   │   ├── GatewayMetrics.cs             # Metrics collector + /metrics /health middleware
-│   │   ├── AdminStatusMiddleware.cs      # Admin endpoints (/admin page + /admin/status + POST /admin/reload)
+│   │   ├── AdminStatusMiddleware.cs      # Admin endpoints (/admin page + /admin/status + reload/snapshots/audit/rollback)
 │   │   ├── AdminDashboard.cs             # Read-only status page HTML (inline CSS/JS, polls status)
+│   │   ├── ConfigSnapshotStore.cs        # Config snapshot/rollback/audit store (pure BCL, SHA-256 guard + hard caps)
 │   │   ├── Logging/
 │   │   │   ├── XTraceLoggerAdapter.cs    # NewLife XTrace -> ILoggerFactory
 │   │   │   ├── NewLifeFileLoggerProvider.cs  # File log provider
@@ -478,6 +479,15 @@ Example:
 | `Admin:DashboardPath` | `/admin` | Read-only status page path |
 | `Admin:ReloadEnabled` | `true` | Enable config hot-reload endpoint (localhost only) |
 | `Admin:ReloadPath` | `/admin/reload` | Reload endpoint (POST; reloads RateLimit / IpFilter) |
+| `Admin:ConfigAuditEndpointsEnabled` | `true` | Enable snapshot / audit / rollback endpoints (all localhost only) |
+| `Admin:SnapshotsPath` | `/admin/snapshots` | Snapshot list endpoint (GET) |
+| `Admin:AuditPath` | `/admin/audit` | Audit entries endpoint (GET, `?take=1..200`) |
+| `Admin:RollbackPath` | `/admin/rollback` | Rollback endpoint (POST, body `{"id":"..."}`) |
+| `Admin:ConfigAudit:Enabled` | `true` | Enable snapshot + audit capture |
+| `Admin:ConfigAudit:Directory` | empty | Snapshot directory; empty = `.gateway-snapshots` beside the config file |
+| `Admin:ConfigAudit:MaxSnapshots` | `10` | Max retained snapshots (hard cap 100) |
+| `Admin:ConfigAudit:MaxAuditEntries` | `500` | Max retained audit lines (hard cap 2000) |
+| `Admin:ConfigAudit:MaxDiffLines` | `50` | Diff lines kept per audit entry |
 | `Logging:EventLog:Enabled` | `false` | Write Warning+ logs to the Windows Event Viewer (Application log) |
 | `Logging:EventLog:Source` | `DotNet.Yarp.Gateway` | Source name shown in Event Viewer |
 | `Logging:EventLog:MinLevel` | `Warning` | Minimum level written to the event log; silently ignored on non-Windows |
@@ -587,7 +597,29 @@ Edit and save `appsettings.json` and **all `Gateway` governance settings take ef
 - **Observability**: `GET /admin/status` returns a `hotReload` node with `reloadCount` / `lastReloadAt` / `lastAttemptAt` / `lastError`.
 - **Note**: atomic file replacement (e.g. `sed -i`, "delete-then-write" tools) breaks the watcher handle; in that case the ~40s polling fallback applies. Normal editor saves (in-place writes) take effect in ≤1s.
 
-### 8.4 nginx migration toolkit
+### 8.4 Config snapshots / rollback / audit
+
+Before every successful hot reload, the **previous version that was actually live** is archived, so a bad edit can be rolled back and every change is traceable. Pure BCL — no new dependencies.
+
+- **When**: only after the validation gate passes and derived state rebuilds successfully. A blocked or failed reload only appends a `blocked` audit entry and **never touches the snapshots** — so a snapshot is always a config that actually ran, and rollback can never land on a broken version. A baseline snapshot is also captured at startup as the rollback anchor.
+- **Audit content**: each `audit.jsonl` line has `at` / `action` (reload / blocked / rollback) / `trigger` (file-watch / manual / rollback) / `actor` / `from` → `to` SHA / `diff` (changed lines, e.g. `~ Gateway:RateLimit:PerMinute  600 -> 999`). It reuses the same `ConfigValidator` and diff engine from 8.3, comparing only the `ReverseProxy` and `Gateway` sections.
+- **Hard caps**: at most `MaxSnapshots` (default 10) snapshots, `MaxAuditEntries` (default 500) audit lines and `MaxDiffLines` (default 50) diff lines per entry — no unbounded growth (same discipline as metric path labels).
+- **Tamper resistance**: each snapshot filename carries the first 16 hex of its content SHA; reading recomputes and verifies it. Tampered content or `../` path traversal is rejected before rollback.
+- **Rollback gate**: `POST /admin/rollback` (localhost only) reads the snapshot → validates the candidate through the **same validation gate** → only on success atomically replaces `appsettings.json` (temp file in the same directory + `File.Move` overwrite) → runs the standard reload flow. An invalid candidate is rejected and the config file is left untouched.
+
+```bash
+# list snapshots (localhost only)
+curl http://127.0.0.1:8080/admin/snapshots
+# last 50 audit entries
+curl "http://127.0.0.1:8080/admin/audit?take=50"
+# roll back to a snapshot (localhost only)
+curl -X POST http://127.0.0.1:8080/admin/rollback -H "Content-Type: application/json" \
+  -d '{"id":"snap-202612130057554728303-78397074C229C578.json"}'
+```
+
+> **Security**: a snapshot is a copy of `appsettings.json` and may contain upstream addresses, certificate paths, etc. Apply the same ACL to `Admin:ConfigAudit:Directory` as to the config file itself. All three endpoints force localhost and a forged `X-Forwarded-For` cannot bypass it. Disable entirely with `Admin:ConfigAudit:Enabled=false` or `Admin:ConfigAuditEndpointsEnabled=false`.
+
+### 8.5 nginx migration toolkit
 
 Two high-friction migration pain points — **config rewriting** and **log-format breakage** — are solved by two pure-BCL tools with no new dependencies.
 

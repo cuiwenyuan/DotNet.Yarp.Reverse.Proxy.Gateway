@@ -70,8 +70,10 @@ public static class GatewayExtensions
         var ipFilterState = sp.GetRequiredService<IpFilterState>();
         var concurrencyState = sp.GetRequiredService<ConcurrencyLimitState>();
         var circuitRegistry = sp.GetRequiredService<CircuitBreakerRegistry>();
+        var admin = sp.GetService<AdminOptions>();
+        var snapshots = new ConfigSnapshotStore(configPath, admin?.ConfigAudit ?? new ConfigAuditOptions());
         return new GatewayHotReload(
-            configPath, options, rateLimitState, ipFilterState, concurrencyState, circuitRegistry, validate);
+            configPath, options, rateLimitState, ipFilterState, concurrencyState, circuitRegistry, validate, snapshots);
         });
         return services;
     }

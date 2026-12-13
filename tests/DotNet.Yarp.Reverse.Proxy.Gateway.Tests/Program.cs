@@ -74,6 +74,7 @@ internal static class Program
         await Run("端点协议校验：h2c 需显式 Http2，非法值启动前失败", TestEndpointProtocols);
         await Run("只读状态页：HTML 自包含、路径注入转义、仅 GET、受开关控制", TestAdminDashboard);
         await Run("事件日志 provider：默认关闭、非 Windows 降级、级别门槛", TestWindowsEventLogProvider);
+        await Run("配置快照：基线/归档上一版/SHA 防篡改/容量上限/审计落盘", TestConfigSnapshotStore);
 
         Console.WriteLine();
         Console.WriteLine($"Tests: {_passed + _failed}, Passed: {_passed}, Failed: {_failed}");
@@ -1839,6 +1840,70 @@ internal static class Program
                 Exception? exception, Func<TState, Exception?, String> formatter) =>
                 _owner.Add(_category, logLevel, formatter(state, exception), exception);
         }
+    }
+
+    private static Task TestConfigSnapshotStore()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "gw-snap-test-" + Guid.NewGuid().ToString("N"));
+        System.IO.Directory.CreateDirectory(root);
+        try
+        {
+            var configPath = Path.Combine(root, "appsettings.json");
+            var v1 = "{\"Gateway\":{\"RateLimit\":{\"PerMinute\":100}}}";
+            var v2 = "{\"Gateway\":{\"RateLimit\":{\"PerMinute\":200}}}";
+            var v3 = "{\"Gateway\":{\"RateLimit\":{\"PerMinute\":300}}}";
+            File.WriteAllText(configPath, v1);
+
+            var store = new ConfigSnapshotStore(configPath, new ConfigAuditOptions
+            {
+                Enabled = true,
+                Directory = root,
+                MaxSnapshots = 3,
+                MaxAuditEntries = 20,
+                MaxDiffLines = 10
+            });
+
+            // 1) 初始化留基线快照
+            store.Initialize(v1);
+            Check(store.ListSnapshots().Count == 1, "初始化应留 1 份基线快照");
+
+            // 2) 提交 v2：归档的必须是上一版 v1，而不是磁盘上的新内容
+            store.RecordChange(v2, "manual", "unit-test");
+            Check(store.ListSnapshots().Count == 2, "提交新版本后应有 2 份快照");
+            var latest = store.ListSnapshots().OrderByDescending(s => s.CreatedAtUtc).First();
+            Check(store.TryReadSnapshot(latest.Id, out var archived, out var readErr),
+                "最新快照应可读（id=" + latest.Id + ", err=" + (readErr ?? "null") + "）");
+            Check(archived == v1, "快照必须归档上一版已生效配置，而非磁盘上的新版本");
+
+            // 3) 审计落盘且含 diff
+            var audit = store.ReadAudit(10);
+            Check(audit.Count >= 1, "审计应至少有 1 条");
+            Check(audit[0].Action == "reload" && audit[0].Diff.Length > 0,
+                "审计应记录 reload 与 diff 行");
+
+            // 4) 篡改快照内容 → SHA 校验必须拒绝
+            var tampered = Path.Combine(root, latest.Id);
+            File.WriteAllText(tampered, v3);
+            Check(!store.TryReadSnapshot(latest.Id, out _, out var err) && err!.Contains("SHA"),
+                "内容被篡改的快照必须被 SHA 校验拒绝");
+
+            // 5) 容量硬上限：连续提交后快照数不得超过 MaxSnapshots
+            for (var i = 0; i < 8; i++)
+            {
+                store.RecordChange(v1 + i, "file-watch", "unit-test");
+            }
+            Check(store.ListSnapshots().Count <= 3, "快照数量必须受 MaxSnapshots 硬上限约束");
+            Check(store.ReadAudit(200).Count <= 20, "审计行数必须受 MaxAuditEntries 硬上限约束");
+
+            // 6) 路径穿越防护
+            Check(!store.TryReadSnapshot("../appsettings.json", out _, out _),
+                "快照 Id 必须拒绝路径穿越");
+        }
+        finally
+        {
+            try { System.IO.Directory.Delete(root, recursive: true); } catch { /* 清理失败不影响断言 */ }
+        }
+        return Task.CompletedTask;
     }
 
     /// <summary>测试用 NewLife 日志：只记录，不落盘。</summary>

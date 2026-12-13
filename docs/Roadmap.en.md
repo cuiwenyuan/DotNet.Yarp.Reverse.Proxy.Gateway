@@ -153,6 +153,8 @@ See [Performance Baseline and P0 Optimizations](Performance-Baseline.en.md).
 | Architecture diagrams (PNG + collapsed Mermaid) | 2026-11-23 | Static images that do not depend on a Mermaid renderer |
 | Windows Service assessment | 2026-11-23 | See section 1 above |
 | Performance baseline + P0 | 2026-12-01 | See section 2 and [Performance Baseline](Performance-Baseline.en.md); also fixed the retry middleware's global buffering that broke SSE streaming |
+| Read-only status page + Windows Event Log | 2026-12-13 | Self-contained `/admin` HTML page; P/Invoke event-log sink (Warning+, off by default) |
+| Config snapshots / rollback / audit | 2026-12-13 | Archive the last live config before every successful reload; diff audit + SHA tamper check + hard caps; one-click rollback through the same validation gate. Top-tier competitor gap, pure BCL with zero new dependencies |
 
 ---
 

@@ -68,6 +68,32 @@ public class AdminStatusMiddleware
             return;
         }
 
+        // 配置审计三端点：均要求 ConfigAudit 启用 + ConfigAuditEndpointsEnabled + localhost。
+        // 快照正文与审计 diff 可能含上游地址/路径，禁止远端读取。
+        if (_options.ConfigAuditEndpointsEnabled && _hotReload is not null)
+        {
+            if (HttpMethods.IsPost(context.Request.Method)
+                && context.Request.Path.Equals(_options.RollbackPath, StringComparison.OrdinalIgnoreCase))
+            {
+                await HandleRollbackAsync(context);
+                return;
+            }
+
+            if (HttpMethods.IsGet(context.Request.Method)
+                && context.Request.Path.Equals(_options.SnapshotsPath, StringComparison.OrdinalIgnoreCase))
+            {
+                await HandleSnapshotsAsync(context);
+                return;
+            }
+
+            if (HttpMethods.IsGet(context.Request.Method)
+                && context.Request.Path.Equals(_options.AuditPath, StringComparison.OrdinalIgnoreCase))
+            {
+                await HandleAuditAsync(context);
+                return;
+            }
+        }
+
         // GET /admin/status：运行状态摘要
         if (HttpMethods.IsGet(context.Request.Method)
             && context.Request.Path.Equals(_options.Path, StringComparison.OrdinalIgnoreCase))
@@ -184,6 +210,100 @@ public class AdminStatusMiddleware
             "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'";
         var html = AdminDashboard.RenderPage(_options.Path, _options.ReloadPath);
         await context.Response.WriteAsync(html);
+    }
+
+    private async Task HandleSnapshotsAsync(HttpContext context)
+    {
+        if (!IsLocalRequest(context))
+        {
+            context.Response.StatusCode = StatusCodes.Status403Forbidden;
+            await context.Response.WriteAsync("Access denied: only localhost allowed.");
+            return;
+        }
+
+        var payload = new
+        {
+            success = true,
+            enabled = _hotReload!.Snapshots.Enabled,
+            directory = _hotReload.Snapshots.Directory,
+            count = _hotReload.Snapshots.ListSnapshots().Count,
+            snapshots = _hotReload.Snapshots.ListSnapshots()
+        };
+        context.Response.StatusCode = StatusCodes.Status200OK;
+        context.Response.ContentType = "application/json";
+        await context.Response.WriteAsync(JsonSerializer.Serialize(payload, JsonOptions));
+    }
+
+    private async Task HandleAuditAsync(HttpContext context)
+    {
+        if (!IsLocalRequest(context))
+        {
+            context.Response.StatusCode = StatusCodes.Status403Forbidden;
+            await context.Response.WriteAsync("Access denied: only localhost allowed.");
+            return;
+        }
+
+        var take = 50;
+        if (int.TryParse(context.Request.Query["take"], out var parsed) && parsed > 0) take = Math.Min(parsed, 200);
+        var payload = new
+        {
+            success = true,
+            entries = _hotReload!.Snapshots.ReadAudit(take)
+        };
+        context.Response.StatusCode = StatusCodes.Status200OK;
+        context.Response.ContentType = "application/json";
+        await context.Response.WriteAsync(JsonSerializer.Serialize(payload, JsonOptions));
+    }
+
+    private async Task HandleRollbackAsync(HttpContext context)
+    {
+        if (!IsLocalRequest(context))
+        {
+            context.Response.StatusCode = StatusCodes.Status403Forbidden;
+            await context.Response.WriteAsync("Access denied: only localhost allowed.");
+            return;
+        }
+
+        string? id = null;
+        try
+        {
+            using var reader = new StreamReader(context.Request.Body);
+            var body = await reader.ReadToEndAsync();
+            if (!string.IsNullOrWhiteSpace(body))
+            {
+                using var doc = JsonDocument.Parse(body);
+                if (doc.RootElement.ValueKind == JsonValueKind.Object
+                    && doc.RootElement.TryGetProperty("id", out var idProp))
+                {
+                    id = idProp.GetString();
+                }
+            }
+        }
+        catch (JsonException)
+        {
+            id = null;
+        }
+
+        if (string.IsNullOrWhiteSpace(id))
+        {
+            context.Response.StatusCode = StatusCodes.Status400BadRequest;
+            context.Response.ContentType = "application/json";
+            await context.Response.WriteAsync("{\"success\":false,\"message\":\"missing snapshot id\"}");
+            return;
+        }
+
+        var actor = context.Connection.RemoteIpAddress?.ToString() ?? "localhost";
+        var ok = _hotReload!.Rollback(id!, actor, out var error);
+        var payload = new
+        {
+            success = ok,
+            id,
+            timestamp = DateTimeOffset.UtcNow,
+            message = ok ? "OK" : error
+        };
+        context.Response.StatusCode = ok ? StatusCodes.Status200OK : StatusCodes.Status400BadRequest;
+        context.Response.ContentType = "application/json";
+        await context.Response.WriteAsync(JsonSerializer.Serialize(payload, JsonOptions));
     }
 
     private async Task HandleReloadAsync(HttpContext context)
