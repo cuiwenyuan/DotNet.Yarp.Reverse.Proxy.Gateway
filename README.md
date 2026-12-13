@@ -1,5 +1,7 @@
 # DotNet.Yarp.Reverse.Proxy.Gateway
 
+简体中文 | [English](README.en.md)
+
 基于 .NET 6 / 8 / 10 的轻量级反向代理网关，用于在 Windows Server 上替代 nginx 的核心转发能力
 （反向代理、负载均衡、健康检查、限流、跨域、入口安全、Location 改写、请求/响应日志）。
 

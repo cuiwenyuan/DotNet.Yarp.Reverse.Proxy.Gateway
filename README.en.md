@@ -1,5 +1,7 @@
 # DotNet.Yarp.Reverse.Proxy.Gateway
 
+[简体中文](README.md) | English
+
 A lightweight reverse-proxy gateway built on .NET 6 / 8 / 10, designed to replace nginx's core
 forwarding capabilities on Windows Server (reverse proxy, load balancing, health checks, rate
 limiting, CORS, edge security, Location rewriting, and request/response logging).
