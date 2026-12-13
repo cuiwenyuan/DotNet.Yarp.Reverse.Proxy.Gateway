@@ -84,6 +84,7 @@ and hard to fold into one unified operations system.
 | CORS | Origin / method / header allowlist | `add_header 'Access-Control-Allow-*'` |
 | Simple API Key auth | Validates `X-Api-Key` header | lightweight `auth_request` |
 | Edge security block | Extension blacklist (.aspx/.php/.jsp…) → 403 | `location ~* \.(aspx\|php)$ { return 403 }` |
+| WAF threat detection | Ported Cube signature set: SQLi/XSS/traversal/command injection/Log4j/SSRF/scanner/honeypot, four modes, zero new packages | ModSecurity / NAXSI |
 | IP allow/deny list | CIDR prefix matching, deny hit → 403 | `allow` / `deny` |
 | Request body size limit | Content-Length over limit → 413 | `client_max_body_size` |
 | Retry on failure | Idempotent requests retry on a different node after 502/504/conn error | `proxy_next_upstream` |
@@ -93,7 +94,7 @@ and hard to fold into one unified operations system.
 | gzip compression | Built-in ResponseCompression (HTTP & HTTPS) | `gzip` |
 | Response cache | In-memory cache of GET/HEAD 200 responses (configurable TTL) | `proxy_cache` |
 | Security headers | X-Frame-Options / nosniff / CSP / Referrer-Policy etc. | SecurityHeaders plugin |
-| Metrics endpoint | `/metrics` (Prometheus text: traffic/latency/status + rate-limit/concurrency/circuit/cache/retry governance metrics) + `/health` liveness probe | `stub_status` |
+| Metrics endpoint | `/metrics` (Prometheus text: traffic/latency/status + rate-limit/concurrency/circuit/cache/retry/WAF governance metrics) + `/health` liveness probe | `stub_status` |
 | Admin endpoints | `/admin` (read-only status page) + `/admin/status` (JSON summary) + `POST /admin/reload` (localhost hot reload) + `/admin/snapshots`, `/admin/audit`, `POST /admin/rollback` (config snapshot/audit/rollback) | nginx plus API |
 | Config precheck | `--test-config` validates config before startup (uniqueness / address validity / transforms via YARP's own validator), exits non-zero on failure | `nginx -t` |
 | Request correlation ID | Generate / pass through `X-Request-ID` across proxy logs, access logs and XTrace, echoed in response | `$request_id` / `X-Request-ID` |
@@ -266,6 +267,8 @@ DotNet.Yarp.Reverse.Proxy.Gateway/   # Repo root (local work dir may be named Do
 │   │   ├── CorsMiddleware.cs             # CORS middleware
 │   │   ├── ApiKeyAuthMiddleware.cs        # Simple API Key auth (401 on failure)
 │   │   ├── AspxBlockerMiddleware.cs      # Extension blacklist block (403 on match)
+│   │   ├── WafDetector.cs                # WAF signature library (ported from Cube, pure BCL)
+│   │   ├── WafMiddleware.cs              # WAF middleware + auto-block state (4 modes/exempt/metrics)
 │   │   ├── IpAddressUtil.cs              # IP/CIDR matching (IPv4/IPv6)
 │   │   ├── IpFilterState.cs              # IP allow/deny shared state + middleware (hot-reloadable)
 │   │   ├── RequestSizeLimitMiddleware.cs # Request body size limit (413 over limit)
@@ -350,7 +353,8 @@ Request → UseForwardedHeaders (restore X-Forwarded-*)
         → ProxyLoggingMiddleware (log request/response details)
         → RetryMiddleware (retry idempotent requests on failure)
         → UseGatewayGovernance:
-             AspxBlocker (extension blacklist)
+             Waf (threat detection / auto-block)
+             → AspxBlocker (extension blacklist)
              → SecurityHeaders (security response headers)
              → IpFilter (IP allow/deny list)
              → RequestSize (request body size limit)
@@ -444,6 +448,16 @@ Example:
 | `Security:Enabled` | `true` | Enable extension blacklist block |
 | `Security:BlockedExtensions` | `aspx,asp,php,jsp,asa,asax,ashx,axd,config` | Blocked extensions |
 | `Security:StatusCode` | `403` | Status code returned on block |
+| `Waf:Enabled` | `false` | Enable WAF (off by default to preserve existing behavior) |
+| `Waf:Mode` | `2` | 0 off / 1 observe / 2 block / 3 auto-block |
+| `Waf:ScanUrl` | `true` | Scan URL + query string (zero cost) |
+| `Waf:ScanBody` | `false` | Scan request body (buffers, breaks SSE/WS/gRPC streaming; off by default) |
+| `Waf:MaxBodyBytes` | `8192` | Body scan limit (hard cap 65536) |
+| `Waf:ExemptPaths` | `/admin,/metrics,/health` | Exempt path prefixes (supports `*`) |
+| `Waf:ExemptUserAgents` | empty | Exempt UAs (supports `*`), lets trusted probes through |
+| `Waf:LogSnippet` | `false` | Log the matched snippet (off to avoid sensitive data on disk) |
+| `Waf:AutoBlockWindowSeconds` / `AutoBlockTimes` / `AutoBlockDurationSeconds` | `300` / `3` / `300` | Auto mode: per-IP strike threshold and block duration |
+| `Waf:GlobalEscalateWindowSeconds` / `Times` / `HoldSeconds` | `60` / `100` / `300` | Auto mode: global temporary tightening on widespread attacks |
 | `IpFilter:Enabled` | `false` | Enable IP allow/deny list |
 | `IpFilter:Allow` / `Deny` | `[]` | Allow/deny entries (CIDR or single IP, e.g. `10.0.0.0/8`); deny wins |
 | `IpFilter:StatusCode` | `403` | Status code returned on block |
@@ -553,6 +567,7 @@ Prometheus text format (pure BCL `Interlocked` counters, no third-party NuGet):
 | Circuit breaker | `gateway_circuit_rejected_total` / `gateway_circuit_failures_total` / `gateway_circuit_successes_total` / `gateway_circuit_breaker_state{bucket="..."}` | Fast failures, downstream failures/successes, and per-bucket state `0=Closed / 1=Open / 2=HalfOpen` |
 | Cache | `gateway_cache_hits_total` / `gateway_cache_misses_total` / `gateway_cache_stored_total` / `gateway_cache_bypassed_total` | Hits, misses, writes, policy bypasses (like `proxy_cache`) |
 | Retry | `gateway_retry_requests_total` / `gateway_retry_attempts_total` / `gateway_retry_exhausted_total` / `gateway_retry_failed_total` | Retry-eligible requests, extra attempts, exhausted budgets, final failures |
+| WAF | `gateway_waf_detected_total` / `gateway_waf_blocked_total` / `gateway_waf_detected_by_category_total{category="..."}` | Signature hits, blocked requests, hits by threat category (category table is capped, overflow → other) |
 | Path distribution | `gateway_requests_by_path{path="..."}` | Emitted only when `Metrics:IncludePathLabels=true`; grouped by first path segment, capped by `MaxPathLabels` with overflow in `path="other"` |
 | Path-label scale | `gateway_metrics_path_labels` / `gateway_metrics_path_labels_overflow_total` | Current label count / cumulative requests attributed to `other` after hitting the cap |
 
@@ -619,7 +634,19 @@ curl -X POST http://127.0.0.1:8080/admin/rollback -H "Content-Type: application/
 
 > **Security**: a snapshot is a copy of `appsettings.json` and may contain upstream addresses, certificate paths, etc. Apply the same ACL to `Admin:ConfigAudit:Directory` as to the config file itself. All three endpoints force localhost and a forged `X-Forwarded-For` cannot bypass it. Disable entirely with `Admin:ConfigAudit:Enabled=false` or `Admin:ConfigAuditEndpointsEnabled=false`.
 
-### 8.5 nginx migration toolkit
+### 8.5 WAF threat detection
+
+NewLife.Cube has a built-in WAF signature library, but it is wired to XCode / caching / a database and Cube itself pulls in 7 NuGet packages. This project **ports only the detection core** (`ThreatDetector`'s 28 combined regexes, 29 scanner UAs, 34 honeypot paths, and protocol-anomaly checks) and rewrites it in pure BCL — **no reference to NewLife.Cube or any of its dependencies**; the two-package rule stands.
+
+- **Categories**: SQL injection, XSS, path traversal, command injection, file inclusion, Log4j, XXE, SSRF, deserialization, dangerous extensions, scanner fingerprints, honeypot probing, protocol anomalies (null bytes / double encoding / control chars / oversized URLs).
+- **Four modes** (`Waf:Mode`): `0` off / `1` observe (metrics + logs only) / `2` block (Level ≥ 2 → 403) / `3` auto (observe by default; after repeated strikes from one IP within the window, block it; temporarily tighten globally during widespread attacks, then fall back). Auto-block uses an in-memory sliding window — no database.
+- **False-positive control** follows Cube: combined signatures (e.g. `union\s+select`) instead of broad keywords; UA fingerprints list only attack tools (curl is deliberately excluded); exempt paths/UAs support `*`; matched snippets are not logged by default to avoid sensitive data on disk.
+- **Streaming safety**: by default only URL and UA are scanned (zero buffering cost). Body scanning (`Waf:ScanBody`) is **off by default** — reading the body buffers it and breaks SSE/WebSocket/gRPC streaming; when enabled it scans only small text payloads (`MaxBodyBytes`, hard cap 64 KB).
+- A hit short-circuits at the front of the governance chain, before rate limiting, auth and YARP. Metrics are in `gateway_waf_*`; `/admin/status` → `governance.waf` shows the current mode, blocked IP count and global-tightening state.
+
+> This is **signature detection**, not a full WAF: no virtual patches, learning model or deep body parsing. Before enabling, run a while in `Mode=1` (observe) against real traffic to confirm there are no false positives, then switch to `Mode=2`.
+
+### 8.6 nginx migration toolkit
 
 Two high-friction migration pain points — **config rewriting** and **log-format breakage** — are solved by two pure-BCL tools with no new dependencies.
 

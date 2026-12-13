@@ -78,6 +78,7 @@ CI/CD 与日志体系。本项目用**纯 .NET** 实现一套可托管在 IIS �
 | 跨域 CORS | 来源 / 方法 / 头白名单 | `add_header 'Access-Control-Allow-*'` |
 | 简易 API Key 认证 | 校验 `X-Api-Key` 头 | `auth_request` 轻量版 |
 | 入口安全拦截 | 扩展名黑名单（.aspx/.php/.jsp…）直接 403 | `location ~* \.(aspx\|php)$ { return 403 }` |
+| WAF 威胁检测 | 移植 Cube 内置特征库：SQL注入/XSS/路径遍历/命令注入/Log4j/SSRF/扫描器/蜜罐，四级模式，零新增包 | ModSecurity / NAXSI |
 | IP 黑白名单 | CIDR 前缀匹配 allow/deny，黑名单命中即 403 | `allow` / `deny` |
 | 请求体大小限制 | Content-Length 超限直接 413 | `client_max_body_size` |
 | 失败重试 | 幂等请求连接失败/502/504 时换节点重试 | `proxy_next_upstream` |
@@ -87,7 +88,7 @@ CI/CD 与日志体系。本项目用**纯 .NET** 实现一套可托管在 IIS �
 | gzip 压缩 | 框架内置 ResponseCompression（HTTP 与 HTTPS 均生效） | `gzip` |
 | 响应缓存 | 内存缓存 GET/HEAD 200 响应（TTL 可配） | `proxy_cache` |
 | 安全响应头 | X-Frame-Options / nosniff / CSP / Referrer-Policy 等 | SecurityHeaders 插件 |
-| 监控指标 | `/metrics`（Prometheus 文本：请求量/耗时/状态码 + 限流/并发/熔断/缓存/重试治理指标）+ `/health` 存活探针 | `stub_status` |
+| 监控指标 | `/metrics`（Prometheus 文本：请求量/耗时/状态码 + 限流/并发/熔断/缓存/重试/WAF 治理指标）+ `/health` 存活探针 | `stub_status` |
 | 管理状态端点 | `/admin`（只读状态页）+ `/admin/status`（JSON 摘要）+ `POST /admin/reload`（localhost 热重载）+ `/admin/snapshots`、`/admin/audit`、`POST /admin/rollback`（配置快照/审计/回滚） | nginx plus API |
 | 配置预检 | `--test-config` 启动前校验配置（唯一性/地址合法性/transforms 由 YARP 自身校验），失败返回非零退出码 | `nginx -t` |
 | 请求链路 ID | 生成/透传 `X-Request-ID`，贯穿 proxy log、access log 与 XTrace，响应头回写 | `$request_id` / `X-Request-ID` |
@@ -244,6 +245,8 @@ DotNet.Yarp.Reverse.Proxy.Gateway/   # 仓库根（本地工作目录名可能�
 │   │   ├── CorsMiddleware.cs             # 跨域中间件
 │   │   ├── ApiKeyAuthMiddleware.cs        # 简易 API Key 认证（失败返回 401）
 │   │   ├── AspxBlockerMiddleware.cs      # 扩展名黑名单拦截（命中返回 403）
+│   │   ├── WafDetector.cs                # WAF 威胁特征库（移植 Cube，纯 BCL，28+ 条组合正则）
+│   │   ├── WafMiddleware.cs              # WAF 中间件 + 自动封禁状态（四级模式/豁免/指标）
 │   │   ├── IpAddressUtil.cs              # IP/CIDR 匹配工具（IPv4/IPv6）
 │   │   ├── IpFilterState.cs              # IP 黑白名单共享状态 + 中间件（可热重载）
 │   │   ├── RequestSizeLimitMiddleware.cs # 请求体大小限制中间件（超限返回 413）
@@ -330,7 +333,8 @@ DotNet.Yarp.Reverse.Proxy.Gateway/   # 仓库根（本地工作目录名可能�
      → ProxyLoggingMiddleware（记录请求/响应详情）
      → RetryMiddleware（失败重试：幂等请求失败时换节点重试）
      → UseGatewayGovernance：
-          AspxBlocker（扩展名黑名单）
+          Waf（威胁检测/自动封禁）
+          → AspxBlocker（扩展名黑名单）
           → SecurityHeaders（安全响应头）
           → IpFilter（IP 黑白名单）
           → RequestSize（请求体大小限制）
@@ -422,6 +426,16 @@ DotNet.Yarp.Reverse.Proxy.Gateway/   # 仓库根（本地工作目录名可能�
 | `Security:Enabled` | `true` | 是否启用扩展名黑名单拦截 |
 | `Security:BlockedExtensions` | `aspx,asp,php,jsp,asa,asax,ashx,axd,config` | 被拦截扩展名 |
 | `Security:StatusCode` | `403` | 拦截返回状态码 |
+| `Waf:Enabled` | `false` | 是否启用 WAF（默认关，避免改变既有行为） |
+| `Waf:Mode` | `2` | 0 关闭 / 1 观察 / 2 拦截 / 3 自动封禁 |
+| `Waf:ScanUrl` | `true` | 扫描 URL + 查询串（零成本） |
+| `Waf:ScanBody` | `false` | 扫描请求体（会缓冲，破坏 SSE/WS/gRPC 流式，默认关） |
+| `Waf:MaxBodyBytes` | `8192` | 请求体扫描上限（硬顶 65536） |
+| `Waf:ExemptPaths` | `/admin,/metrics,/health` | 豁免路径前缀（支持 `*`） |
+| `Waf:ExemptUserAgents` | 空 | 豁免 UA（支持 `*`），放行受信任探针 |
+| `Waf:LogSnippet` | `false` | 日志是否记录命中片段（防敏感数据落盘） |
+| `Waf:AutoBlockWindowSeconds` / `AutoBlockTimes` / `AutoBlockDurationSeconds` | `300` / `3` / `300` | 自动模式：同 IP 累计攻击阈值与封禁时长 |
+| `Waf:GlobalEscalateWindowSeconds` / `Times` / `HoldSeconds` | `60` / `100` / `300` | 自动模式：大范围攻击全局临时收紧 |
 | `IpFilter:Enabled` | `false` | 是否启用 IP 黑白名单 |
 | `IpFilter:Allow` / `Deny` | `[]` | 白/黑名单（CIDR 或单 IP，如 `10.0.0.0/8`）；黑名单优先 |
 | `IpFilter:StatusCode` | `403` | 拦截返回状态码 |
@@ -530,6 +544,7 @@ DotNet.Yarp.Reverse.Proxy.Gateway/   # 仓库根（本地工作目录名可能�
 | 熔断 | `gateway_circuit_rejected_total` / `gateway_circuit_failures_total` / `gateway_circuit_successes_total` / `gateway_circuit_breaker_state{bucket="..."}` | 快速失败、下游成败计数；分桶状态 `0=Closed / 1=Open / 2=HalfOpen` |
 | 缓存 | `gateway_cache_hits_total` / `gateway_cache_misses_total` / `gateway_cache_stored_total` / `gateway_cache_bypassed_total` | 命中、未命中、写入、策略绕过次数（对应 `proxy_cache`） |
 | 重试 | `gateway_retry_requests_total` / `gateway_retry_attempts_total` / `gateway_retry_exhausted_total` / `gateway_retry_failed_total` | 有资格重试的请求、额外尝试次数、预算耗尽、最终失败 |
+| WAF | `gateway_waf_detected_total` / `gateway_waf_blocked_total` / `gateway_waf_detected_by_category_total{category="..."}` | 特征命中、拦截次数、按威胁类别分布（类别表有上限，超出归入 other） |
 | 路径分布 | `gateway_requests_by_path{path="..."}` | 仅在 `Metrics:IncludePathLabels=true` 时输出，按路径首段聚合；受 `MaxPathLabels` 限制，超出归入 `path="other"` |
 | 路径标签规模 | `gateway_metrics_path_labels` / `gateway_metrics_path_labels_overflow_total` | 当前标签数 / 因达到上限而归入 other 的累计请求数 |
 
@@ -580,7 +595,19 @@ curl -X POST http://127.0.0.1:8080/admin/rollback -H "Content-Type: application/
 
 > **安全**：快照正文是 `appsettings.json` 的副本，可能含上游地址、证书路径等敏感项；快照目录（`Admin:ConfigAudit:Directory`）须按配置文件同等等级设 ACL，三个端点均强制 localhost、伪造 `X-Forwarded-For` 无法绕过。需要彻底关闭时设 `Admin:ConfigAudit:Enabled=false` 或 `Admin:ConfigAuditEndpointsEnabled=false`。
 
-### 8.5 nginx 迁移套件
+### 8.5 WAF 威胁检测（移植 NewLife.Cube 特征库，零新增包）
+
+NewLife.Cube 内置了一套实用的 WAF 特征库，但它挂在 XCode/缓存/数据库上，且自身依赖 7 个 NuGet。本项目**只移植检测核心**（`ThreatDetector` 的 28 条组合正则 + 29 个扫描器 UA + 34 个蜜罐路径 + 协议异常检测），用纯 BCL 重写，**不引用 NewLife.Cube 及其任何依赖**，两包铁律不变。
+
+- **检测类别**：SQL 注入、XSS、路径遍历、命令注入、文件包含、Log4j、XXE、SSRF、反序列化、危险后缀、扫描器指纹、蜜罐探测、协议异常（空字节/双重编码/控制字符/超长 URL）。
+- **四级模式**（`Waf:Mode`）：`0` 关 / `1` 观察（只记指标和日志）/ `2` 拦截（Level≥2 返回 403）/ `3` 自动（默认观察，同 IP 在窗口内累计攻击达标后封禁，大范围攻击期间全局临时收紧，到期自动回落）。自动封禁用内存滑动窗口实现，不依赖数据库。
+- **误报控制**沿用 Cube 思路：组合式特征（如 `union\s+select`）而非宽泛关键词；UA 指纹只列攻击工具、不含 curl 等通用客户端；豁免路径/UA 支持 `*`；命中片段默认不写日志防敏感数据落盘。
+- **流式安全**：默认只扫 URL 和 UA（零缓冲成本）；请求体扫描 `Waf:ScanBody` **默认关闭**——读取请求体会缓冲并破坏 SSE/WebSocket/gRPC 语义，确需开启时仅扫小体积文本（`MaxBodyBytes`，硬顶 64KB）。
+- 命中即在治理链最前短路，不进入限流/认证/YARP；指标见 `gateway_waf_*`，`/admin/status` 的 `governance.waf` 显示当前模式、封禁 IP 数与全局收紧状态。
+
+> 这是**规则检测**而非完整 WAF：没有虚拟补丁、学习模型或请求体深度解析。上线前建议先用 `Mode=1` 观察模式跑一段真实流量，确认无误报再切 `Mode=2`。
+
+### 8.6 nginx 迁移套件
 
 从 nginx 迁移时两个高频痛点——**配置改写**与**日志格式断裂**——由两个纯 BCL 工具解决，不引入任何新依赖。
 

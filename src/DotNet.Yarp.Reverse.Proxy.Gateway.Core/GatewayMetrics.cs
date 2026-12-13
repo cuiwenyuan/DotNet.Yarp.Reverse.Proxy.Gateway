@@ -116,6 +116,29 @@ public sealed class GatewayMetrics
     /// <summary>因标签表已满而归入 other 的累计请求数。</summary>
     public long PathLabelOverflow => Interlocked.Read(ref _pathOverflow);
 
+    // ---- WAF 威胁检测（类别标签有上限，防扫描器把标签表撑爆）----
+    private const int MaxWafCategoryLabels = 64;
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, long> _wafDetectedByCategory = new();
+    private long _wafDetectedTotal;
+    private long _wafBlockedTotal;
+
+    /// <summary>WAF 命中一次（按类别计数）。类别来自固定特征库，数量天然有限，仍设硬上限保险。</summary>
+    public void RecordWafDetected(string? category)
+    {
+        Interlocked.Increment(ref _wafDetectedTotal);
+        var key = string.IsNullOrEmpty(category) ? "other" : category;
+        if (!_wafDetectedByCategory.ContainsKey(key) && _wafDetectedByCategory.Count >= MaxWafCategoryLabels)
+            key = "other";
+        _wafDetectedByCategory.AddOrUpdate(key, 1, (_, c) => c + 1);
+    }
+
+    /// <summary>WAF 拦截一次请求。</summary>
+    public void RecordWafBlocked() => Interlocked.Increment(ref _wafBlockedTotal);
+
+    public long WafDetectedTotal => Interlocked.Read(ref _wafDetectedTotal);
+    public long WafBlockedTotal => Interlocked.Read(ref _wafBlockedTotal);
+    public int WafCategoryCount => _wafDetectedByCategory.Count;
+
     public void RecordRateLimitAllowed() => Interlocked.Increment(ref _rateLimitAllowed);
 
     public void RecordRateLimitRejected() => Interlocked.Increment(ref _rateLimitRejected);
@@ -350,6 +373,19 @@ public sealed class GatewayMetrics
             Interlocked.Read(ref _retryExhausted));
         AppendCounter(sb, "gateway_retry_failed_total", "Requests that finally failed after retries.",
             Interlocked.Read(ref _retryFailures));
+
+        // ---- WAF 威胁检测 ----
+        AppendCounter(sb, "gateway_waf_detected_total", "Requests that matched a WAF threat signature.",
+            Interlocked.Read(ref _wafDetectedTotal));
+        AppendCounter(sb, "gateway_waf_blocked_total", "Requests blocked by the WAF.",
+            Interlocked.Read(ref _wafBlockedTotal));
+        sb.Append("# HELP gateway_waf_detected_by_category_total WAF detections by threat category.\n");
+        sb.Append("# TYPE gateway_waf_detected_by_category_total counter\n");
+        foreach (var kv in _wafDetectedByCategory)
+        {
+            sb.Append("gateway_waf_detected_by_category_total{category=\"").Append(EscapeLabelValue(kv.Key))
+              .Append("\"} ").Append(kv.Value).Append('\n');
+        }
 
         return sb.ToString();
     }

@@ -31,6 +31,7 @@ public sealed class GatewayHotReload : IDisposable
     private readonly IpFilterState _ipFilterState;
     private readonly ConcurrencyLimitState _concurrencyState;
     private readonly CircuitBreakerRegistry _circuitRegistry;
+    private readonly WafState? _wafState;
     private readonly Func<string, (bool ok, string? error)> _validate;
     private readonly string _configPath;
     private readonly ConfigSnapshotStore _snapshots;
@@ -80,7 +81,8 @@ public sealed class GatewayHotReload : IDisposable
         ConcurrencyLimitState concurrencyState,
         CircuitBreakerRegistry circuitRegistry,
         Func<string, (bool ok, string? error)> validate,
-        ConfigSnapshotStore? snapshots = null)
+        ConfigSnapshotStore? snapshots = null,
+        WafState? wafState = null)
     {
         _configPath = configPath;
         _shared = shared;
@@ -88,6 +90,7 @@ public sealed class GatewayHotReload : IDisposable
         _ipFilterState = ipFilterState;
         _concurrencyState = concurrencyState;
         _circuitRegistry = circuitRegistry;
+        _wafState = wafState;
         _validate = validate;
         _snapshots = snapshots ?? new ConfigSnapshotStore(configPath);
 
@@ -268,6 +271,7 @@ public sealed class GatewayHotReload : IDisposable
                 _ipFilterState.ApplyOptions(fresh.IpFilter);
                 _concurrencyState.ApplyOptions(fresh.ConcurrencyLimit);
                 _circuitRegistry.ApplyOptions(fresh.CircuitBreaker);
+                _wafState?.ApplyOptions(fresh.Waf);
 
                 // 应用成功后才提交上一版快照：从磁盘读到的新内容作为新版本，
                 // store 内部保存的"当前生效内容"作为被归档的上一版。

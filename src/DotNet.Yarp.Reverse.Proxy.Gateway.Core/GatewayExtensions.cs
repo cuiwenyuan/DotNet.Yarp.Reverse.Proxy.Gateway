@@ -34,15 +34,17 @@ public static class GatewayExtensions
         services.AddSingleton(options.CorrelationId);
         services.AddSingleton(options.ConcurrencyLimit);
         services.AddSingleton(options.Compression);
+        services.AddSingleton(options.Waf);
         services.AddSingleton<NginxAccessLogWriter>();
         services.AddSingleton<SimpleMemoryCache>();
 
-        // 有派生状态的组件：限流器令牌桶、IP 规则集、并发槽位、熔断分桶。
+        // 有派生状态的组件：限流器令牌桶、IP 规则集、并发槽位、熔断分桶、WAF 封禁窗口。
         // 热重载时会经 ApplyOptions 原地重建；Metrics 显式注入这些单例以输出治理指标。
         services.AddSingleton(new RateLimitState(options.RateLimit));
         services.AddSingleton(new IpFilterState(options.IpFilter));
         services.AddSingleton(new ConcurrencyLimitState(options.ConcurrencyLimit));
         services.AddSingleton(new CircuitBreakerRegistry(options.CircuitBreaker));
+        services.AddSingleton(new WafState(options.Waf));
         services.AddSingleton(sp => new GatewayMetrics(
             options.Metrics,
             sp.GetRequiredService<ConcurrencyLimitState>(),
@@ -70,10 +72,11 @@ public static class GatewayExtensions
         var ipFilterState = sp.GetRequiredService<IpFilterState>();
         var concurrencyState = sp.GetRequiredService<ConcurrencyLimitState>();
         var circuitRegistry = sp.GetRequiredService<CircuitBreakerRegistry>();
+        var wafState = sp.GetService<WafState>();
         var admin = sp.GetService<AdminOptions>();
         var snapshots = new ConfigSnapshotStore(configPath, admin?.ConfigAudit ?? new ConfigAuditOptions());
         return new GatewayHotReload(
-            configPath, options, rateLimitState, ipFilterState, concurrencyState, circuitRegistry, validate, snapshots);
+            configPath, options, rateLimitState, ipFilterState, concurrencyState, circuitRegistry, validate, snapshots, wafState);
         });
         return services;
     }
@@ -155,7 +158,7 @@ public static class GatewayExtensions
 
     /// <summary>
     /// 入口统一治理中间件顺序（最外层到最内层）：
-    ///   AspxBlocker(扩展名黑名单) -> SecurityHeaders(安全响应头) -> IpFilter(IP黑白名单)
+    ///   Waf(威胁检测/自动封禁) -> AspxBlocker(扩展名黑名单) -> SecurityHeaders(安全响应头) -> IpFilter(IP黑白名单)
     ///   -> RequestSize(请求体大小限制) -> CORS -> RateLimit(限流) -> ConcurrencyLimit(并发上限)
     ///   -> CircuitBreaker(熔断) -> ApiKeyAuth(API Key) -> JwtAuth(JWT Bearer)
     ///   -> ResponseCache(响应缓存) -> LocationRewrite(重定向改写)
@@ -166,6 +169,8 @@ public static class GatewayExtensions
     public static IApplicationBuilder UseGatewayGovernance(this IApplicationBuilder app)
     {
         return app
+            // WAF 威胁检测放最前：命中即在限流/认证/YARP 之前短路，避免攻击流量消耗后端资源。
+            .UseMiddleware<WafMiddleware>()
             .UseMiddleware<AspxBlockerMiddleware>()
             .UseMiddleware<SecurityHeadersMiddleware>()
             .UseMiddleware<IpFilterMiddleware>()

@@ -134,7 +134,7 @@ See [Performance Baseline and P0 Optimizations](Performance-Baseline.en.md).
 | Item | Value | Prerequisite |
 | --- | --- | --- |
 | ~~Windows Event Log output~~ done | Implemented via `advapi32` P/Invoke — zero new NuGet, two-package rule intact; Warning+, off by default | See section 2; deployment guide section 9 |
-| Lightweight WAF (rule set) | Baseline blocking of SQL injection / XSS / path traversal | Rule source and false-positive rate must be validated first; in-house cost is high |
+| ~~Lightweight WAF (rule set)~~ ✅ done | Ported Cube 6.17 built-in signatures (28 combined regexes / 29 scanner UAs / 34 honeypots / protocol anomalies), pure BCL with zero new packages | See section 2 and README 8.5; run in Mode=1 first to validate false positives |
 | ~~Read-only dashboard page~~ done | Positioned as a "gateway runtime" page (throughput/memory/hot reload/governance), distinct from the Agent "process management" panel; browser polls `/admin/status` and reuses its redaction | See section 2 |
 | ~~Dedicated gRPC validation~~ done | Verified with a hand-written stub, avoiding `Grpc.AspNetCore` and the NuGet constraint; results in baseline section 8 | — |
 | ~~Throughput under self-managed TLS / HTTP/2~~ done | TLS costs 12.3%, h2 recovers to 98.5%, 1 MB at 1,306 MB/s; results in baseline section 6 | — |
@@ -155,6 +155,7 @@ See [Performance Baseline and P0 Optimizations](Performance-Baseline.en.md).
 | Performance baseline + P0 | 2026-12-01 | See section 2 and [Performance Baseline](Performance-Baseline.en.md); also fixed the retry middleware's global buffering that broke SSE streaming |
 | Read-only status page + Windows Event Log | 2026-12-13 | Self-contained `/admin` HTML page; P/Invoke event-log sink (Warning+, off by default) |
 | Config snapshots / rollback / audit | 2026-12-13 | Archive the last live config before every successful reload; diff audit + SHA tamper check + hard caps; one-click rollback through the same validation gate. Top-tier competitor gap, pure BCL with zero new dependencies |
+| WAF threat detection | 2026-12-13 | Ported the ThreatDetector signature set from NewLife.Cube 6.17.2026.1202 (combined regexes / scanners / honeypots / protocol anomalies), zero new NuGet; four modes + auto-block + exemptions + `gateway_waf_*` metrics. ScanBody off by default to protect SSE/WS/gRPC streaming; tests 48→50 |
 
 ---
 

@@ -387,8 +387,16 @@ Warning+ only, implemented through the system `advapi32` with **no new NuGet dep
 This lets operators filter by source in Event Viewer instead of digging through `Log\` files first;
 it runs alongside file logging without replacing it. Automatically skipped on non-Windows.
 
+**Enable WAF (optional)**: set `Gateway:Waf:Enabled=true` (off by default). Before going live, run in
+`Gateway:Waf:Mode=1` (observe) against real traffic and check `gateway_waf_detected_by_category_total`
+on `/metrics` to rule out false positives, then switch to `Mode=2` (block). `Mode=3` (auto) temporarily
+blocks an IP after repeated strikes. Body scanning (`Waf:ScanBody`) is off by default because it buffers
+the body and breaks SSE/WebSocket/gRPC streaming; enable it only for small form endpoints. Blocked
+requests return 403, and `governance.waf` on `/admin/status` shows the current mode, blocked IP count and
+global-tightening state.
+
 Order: check `Log\` for "gateway started" → check the logged `Content root path` points at the
-publish directory → open `GET /admin` for a live overview → check `hotReload` on `/admin/status`.
+publish directory → open `GET /admin` for a live overview → check `hotReload` and `governance.waf` on `/admin/status`.
 
 > Under a service the working directory is `C:\Windows\System32`. The host pins ContentRoot to the
 > application directory, so `appsettings.json` is always found. If you change the startup path,

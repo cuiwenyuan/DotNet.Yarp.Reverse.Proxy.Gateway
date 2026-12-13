@@ -32,11 +32,15 @@ public class AdminStatusMiddleware
     private readonly GatewayHotReload? _hotReload;
     private readonly ConcurrencyLimitState? _concurrencyState;
     private readonly CircuitBreakerRegistry? _circuitRegistry;
+    private readonly WafOptions _wafOptions;
+    private readonly WafState? _wafState;
 
     public AdminStatusMiddleware(
         RequestDelegate next,
         AdminOptions options,
         GatewayMetrics metrics,
+        WafOptions? wafOptions = null,
+        WafState? wafState = null,
         GatewayConfigReloader? reloader = null,
         GatewayHotReload? hotReload = null,
         ConcurrencyLimitState? concurrencyState = null,
@@ -45,6 +49,8 @@ public class AdminStatusMiddleware
         _next = next;
         _options = options;
         _metrics = metrics;
+        _wafOptions = wafOptions ?? new WafOptions();
+        _wafState = wafState;
         _reloader = reloader;
         _hotReload = hotReload;
         _concurrencyState = concurrencyState;
@@ -189,6 +195,15 @@ public class AdminStatusMiddleware
                     attempts = governance.RetryAttempts,
                     exhausted = governance.RetryExhausted,
                     failures = governance.RetryFailures
+                },
+                waf = new
+                {
+                    enabled = _wafOptions.Enabled,
+                    mode = _wafOptions.Mode,
+                    detected = _metrics.WafDetectedTotal,
+                    blocked = _metrics.WafBlockedTotal,
+                    blockedIps = _wafState?.BlockedIpCount ?? 0,
+                    globallyEscalated = _wafState?.IsGloballyEscalated ?? false
                 }
             }
         };

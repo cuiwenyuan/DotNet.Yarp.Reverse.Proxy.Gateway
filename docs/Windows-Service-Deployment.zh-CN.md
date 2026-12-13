@@ -384,8 +384,14 @@ Application 日志（来源 `DotNet.Yarp.Gateway`，可用 `Logging:EventLog:Sou
 只收 Warning+，用系统 `advapi32` 实现，**不新增任何 NuGet**。这样运维排错时不必先翻 `Log\` 文件，
 直接在事件查看器里按来源过滤即可；与文件日志并行、互不替代。非 Windows 平台自动跳过。
 
+**启用 WAF（可选）**：`Gateway:Waf:Enabled=true` 开启威胁检测（默认关）。上线前先用
+`Gateway:Waf:Mode=1`（观察模式）跑一段真实流量，在 `/metrics` 看 `gateway_waf_detected_by_category_total`
+确认无误报，再切 `Mode=2`（拦截）。`Mode=3`（自动）可在同 IP 连续攻击后自动封禁一段时间。
+请求体扫描 `Waf:ScanBody` 默认关闭——它会缓冲请求体并破坏 SSE/WebSocket/gRPC 流式；确需开启只针对小体积表单接口。
+被拦截请求返回 403，`/admin/status` 的 `governance.waf` 显示当前模式、封禁 IP 数与全局收紧状态。
+
 **排错顺序**：先看 `Log\` 里有没有「网关已启动」→ 再看 `Content root path` 是否指向发布目录  
-→ 需要实时概览就打开 `GET /admin` → 最后看 `/admin/status` 的 `hotReload` 与降级字段。
+→ 需要实时概览就打开 `GET /admin` → 最后看 `/admin/status` 的 `hotReload`、`governance.waf` 与降级字段。
 
 > 服务模式下当前工作目录是 `C:\Windows\System32`。宿主已显式把 ContentRoot 指向程序目录，  
 > 因此 `appsettings.json` 一定能被读到；若你自行改了启动方式，务必确认日志里的  

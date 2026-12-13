@@ -35,6 +35,8 @@ public class GatewayOptions
     public ShutdownOptions Shutdown { get; set; } = new();
     /// <summary>响应压缩（对应 nginx gzip / gzip_min_length / gzip_types）。</summary>
     public CompressionOptions Compression { get; set; } = new();
+    /// <summary>WAF 威胁检测（移植自 NewLife.Cube 的内置特征库，零 NuGet 依赖）。</summary>
+    public WafOptions Waf { get; set; } = new();
 }
 
 /// <summary>
@@ -523,3 +525,71 @@ public class ConfigAuditOptions
     /// <summary>单条审计里最多保留的 diff 行数，默认 50。</summary>
     public int MaxDiffLines { get; set; } = 50;
 }
+
+/// <summary>
+/// WAF 威胁检测配置（Gateway:Waf）。移植自 NewLife.Cube 的安全模式与内置特征库思路，
+/// 但未引用其 NuGet 包；检测核心为纯 BCL 实现。
+///
+/// 安全模式（Mode）：0=关闭；1=观察（只记录不拦截）；2=拦截（Level≥2 返回拦截响应）；
+/// 3=自动（默认观察，同 IP 在窗口内累计攻击达标后封禁，大范围攻击时全局临时收紧）。
+/// 注意：反向代理场景下请求体读取需要缓冲，会破坏 SSE / WebSocket / gRPC 流式语义，
+/// 因此 ScanBody 默认关闭；确需开启时应只针对小体积表单类接口。
+/// </summary>
+public class WafOptions
+{
+    /// <summary>是否启用 WAF。默认关闭，避免改变既有部署行为（与其余治理项一致）。</summary>
+    public bool Enabled { get; set; }
+
+    /// <summary>安全模式：0 关闭 / 1 观察 / 2 拦截 / 3 自动。默认 2（拦截）。</summary>
+    public int Mode { get; set; } = 2;
+
+    /// <summary>是否扫描 URL（含查询串）。默认开启，零成本。</summary>
+    public bool ScanUrl { get; set; } = true;
+
+    /// <summary>
+    /// 是否扫描请求体。默认关闭：读取请求体会缓冲并破坏 SSE/WS/gRPC 流式，
+    /// 且请求体可能含敏感数据。开启后仅扫描文本类型且体积 ≤ MaxBodyBytes 的请求。
+    /// </summary>
+    public bool ScanBody { get; set; }
+
+    /// <summary>请求体扫描上限（字节），默认 8192；硬上限 65536，超限直接跳过。</summary>
+    public int MaxBodyBytes { get; set; } = 8192;
+
+    /// <summary>拦截时返回的 HTTP 状态码，默认 403。</summary>
+    public int StatusCode { get; set; } = StatusCodes.Status403Forbidden;
+
+    /// <summary>拦截时返回的响应体文本，默认一句通用提示（不回显命中特征，避免信息泄露）。</summary>
+    public string BlockContent { get; set; } = "Forbidden";
+
+    /// <summary>是否把命中片段写入日志。默认关闭，避免敏感请求体内容落盘。</summary>
+    public bool LogSnippet { get; set; }
+
+    /// <summary>
+    /// 豁免路径前缀（逗号分隔，支持 * 通配符）。命中者完全跳过 WAF 检测。
+    /// 默认把管理/指标端点排除：它们是本机运维面，且路径中的查询参数可能被误判。
+    /// </summary>
+    public string[] ExemptPaths { get; set; } = { "/admin", "/metrics", "/health" };
+
+    /// <summary>
+    /// 豁免的 User-Agent（逗号分隔，支持 * 通配符）。用于放行受信任的内部扫描器 / 监控探针。
+    /// </summary>
+    public string[] ExemptUserAgents { get; set; } = Array.Empty<string>();
+
+    /// <summary>同一 IP 触发 Level 2 攻击的累计窗口（秒），默认 300。仅 Mode=3 使用。</summary>
+    public int AutoBlockWindowSeconds { get; set; } = 300;
+
+    /// <summary>同一 IP 在窗口内触发多少次 Level 2 攻击后封禁，默认 3。仅 Mode=3 使用。</summary>
+    public int AutoBlockTimes { get; set; } = 3;
+
+    /// <summary>自动封禁持续时间（秒），默认 300。到期自动解除。</summary>
+    public int AutoBlockDurationSeconds { get; set; } = 300;
+
+    /// <summary>
+    /// 全局临时收紧：窗口内 Level 2 攻击事件达到阈值时，对所有请求收紧为拦截，到期自动回落。
+    /// 默认 60 秒窗口 / 100 次 / 持续 300 秒。仅 Mode=3 使用。
+    /// </summary>
+    public int GlobalEscalateWindowSeconds { get; set; } = 60;
+    public int GlobalEscalateTimes { get; set; } = 100;
+    public int GlobalEscalateHoldSeconds { get; set; } = 300;
+}
+
