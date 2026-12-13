@@ -76,6 +76,16 @@ public class AdminStatusMiddleware
             return;
         }
 
+        // GET /admin：只读状态页（人看得懂的 HTML，浏览器自行轮询上面的 status 端点）。
+        // 页面里没有任何数据，脱敏完全交给 status 端点，因此不会比 API 泄露更多信息。
+        if (_options.DashboardEnabled
+            && HttpMethods.IsGet(context.Request.Method)
+            && context.Request.Path.Equals(_options.DashboardPath, StringComparison.OrdinalIgnoreCase))
+        {
+            await HandleDashboardAsync(context);
+            return;
+        }
+
         await _next(context);
     }
 
@@ -160,6 +170,20 @@ public class AdminStatusMiddleware
         context.Response.StatusCode = StatusCodes.Status200OK;
         context.Response.ContentType = "application/json";
         await context.Response.WriteAsync(JsonSerializer.Serialize(payload, JsonOptions));
+    }
+
+    private async Task HandleDashboardAsync(HttpContext context)
+    {
+        // 内联 CSS/JS 的页面必须显式放宽 CSP，否则若宿主/前置加了默认策略会被拦成空白页。
+        // 只放行自身脚本与样式，不引任何外部资源；页面本身不含数据，最小权限即可。
+        context.Response.StatusCode = StatusCodes.Status200OK;
+        context.Response.ContentType = "text/html; charset=utf-8";
+        context.Response.Headers["Cache-Control"] = "no-store";
+        context.Response.Headers["X-Content-Type-Options"] = "nosniff";
+        context.Response.Headers["Content-Security-Policy"] =
+            "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'";
+        var html = AdminDashboard.RenderPage(_options.Path, _options.ReloadPath);
+        await context.Response.WriteAsync(html);
     }
 
     private async Task HandleReloadAsync(HttpContext context)

@@ -43,12 +43,19 @@ public static class GatewayLogging
         var fileEnabled = builder.Configuration.GetValue("Logging:File:Enabled", true);
         if (fileEnabled) builder.Logging.AddProvider(NewLifeFileLoggerProvider.FromSettings());
 
+        // Windows 事件日志（可选，默认关闭）：Warning+ 写进事件查看器 Application 日志。
+        // 非 Windows / 未启用时工厂返回 null，不挂载、零副作用。
+        var eventLog = WindowsEventLogLoggerProvider.FromConfiguration(builder.Configuration);
+        var eventLogEnabled = eventLog is not null;
+        if (eventLog is not null) builder.Logging.AddProvider(eventLog);
+
         return new GatewayLogSetup
         {
             Level = level,
             Source = source,
             FileEnabled = fileEnabled,
             FilePath = fileEnabled ? setting.LogPath : null,
+            EventLogEnabled = eventLogEnabled,
         };
     }
 
@@ -65,7 +72,8 @@ public static class GatewayLogging
 
         StartupLog.Write($"日志管道：NewLife XTrace -> ILoggerFactory（category={XTraceLoggerAdapter.DefaultCategory}），"
             + $"级别 {setup.Level} 来自 {setup.Source}；"
-            + (setup.FileEnabled ? $"文件输出 {setup.FilePath}" : "文件输出已关闭"));
+            + (setup.FileEnabled ? $"文件输出 {setup.FilePath}" : "文件输出已关闭")
+            + $"；事件日志 {(setup.EventLogEnabled ? "已启用" : "已关闭")}");
     }
 }
 
@@ -83,4 +91,7 @@ public sealed class GatewayLogSetup
 
     /// <summary>文件日志目录。</summary>
     public String? FilePath { get; init; }
+
+    /// <summary>是否挂了 Windows 事件日志 provider（Warning+）。</summary>
+    public Boolean EventLogEnabled { get; init; }
 }

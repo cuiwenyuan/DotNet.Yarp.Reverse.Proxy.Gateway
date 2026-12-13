@@ -68,8 +68,8 @@ and hard to fold into one unified operations system.
 | Not a service | IIS app-pool hosting: auto-start on boot, auto-recycle on crash |
 | Port 443 taken / conflicts with IIS | The gateway IS an IIS-hosted app — there is no nginx-vs-IIS port conflict; the 443 binding is managed and visualized by IIS |
 | Fragile configuration | `--test-config` precheck (like `nginx -t`) + `POST /admin/reload` online hot reload |
-| No monitoring | `/metrics` (Prometheus) + `/health` + `/admin/status` |
-| No management API | `/admin/status` + `/admin/reload` admin endpoints |
+| No monitoring | `/metrics` (Prometheus) + `/health` + `/admin/status` + `/admin` read-only status page |
+| No management API | `/admin/status` + `/admin/reload` admin endpoints + `/admin` human-readable status page |
 | Ecosystem split | Pure .NET: same ecosystem as CI/CD, secret stores, and logging |
 
 ## 2. Features
@@ -94,7 +94,7 @@ and hard to fold into one unified operations system.
 | Response cache | In-memory cache of GET/HEAD 200 responses (configurable TTL) | `proxy_cache` |
 | Security headers | X-Frame-Options / nosniff / CSP / Referrer-Policy etc. | SecurityHeaders plugin |
 | Metrics endpoint | `/metrics` (Prometheus text: traffic/latency/status + rate-limit/concurrency/circuit/cache/retry governance metrics) + `/health` liveness probe | `stub_status` |
-| Admin endpoints | `/admin/status` (JSON summary) + `POST /admin/reload` (localhost hot reload of governance config) | nginx plus API |
+| Admin endpoints | `/admin` (read-only status page) + `/admin/status` (JSON summary) + `POST /admin/reload` (localhost hot reload of governance config) | nginx plus API |
 | Config precheck | `--test-config` validates config before startup (uniqueness / address validity / transforms via YARP's own validator), exits non-zero on failure | `nginx -t` |
 | Request correlation ID | Generate / pass through `X-Request-ID` across proxy logs, access logs and XTrace, echoed in response | `$request_id` / `X-Request-ID` |
 | Upstream timeouts | Connect timeout + per-cluster ActivityTimeout | `proxy_connect_timeout` / `proxy_read_timeout` |
@@ -276,7 +276,12 @@ DotNet.Yarp.Reverse.Proxy.Gateway/   # Repo root (local work dir may be named Do
 │   │   ├── ResponseCacheMiddleware.cs    # Response cache middleware (proxy_cache)
 │   │   ├── SecurityHeadersMiddleware.cs  # Security response headers middleware
 │   │   ├── GatewayMetrics.cs             # Metrics collector + /metrics /health middleware
-│   │   ├── AdminStatusMiddleware.cs      # Admin endpoints (/admin/status + POST /admin/reload)
+│   │   ├── AdminStatusMiddleware.cs      # Admin endpoints (/admin page + /admin/status + POST /admin/reload)
+│   │   ├── AdminDashboard.cs             # Read-only status page HTML (inline CSS/JS, polls status)
+│   │   ├── Logging/
+│   │   │   ├── XTraceLoggerAdapter.cs    # NewLife XTrace -> ILoggerFactory
+│   │   │   ├── NewLifeFileLoggerProvider.cs  # File log provider
+│   │   │   └── WindowsEventLogLoggerProvider.cs  # Windows Event Log (Warning+, opt-in)
 │   │   ├── GatewayConfigReloader.cs      # Governance config hot reloader (RateLimit/IpFilter)
 │   │   ├── LocationRewriteMiddleware.cs   # Redirect Location rewrite
 │   │   ├── ProxyLoggingMiddleware.cs      # Request/response detail logging
@@ -467,10 +472,15 @@ Example:
 | `Metrics:MaxPathLabels` | `1000` | Cap on path labels; new prefixes go to `path="other"` past the cap, so scanners cannot bloat `/metrics` into tens of MB |
 | `HttpTimeout:Enabled` | `true` | Enable upstream connect timeout |
 | `HttpTimeout:ConnectSeconds` | `10` | TCP connect timeout to backend (s); per-request activity timeout via cluster `HttpRequest.ActivityTimeout` |
-| `Admin:Enabled` | `true` | Enable admin endpoints |
+| `Admin:Enabled` | `true` | Enable admin endpoints (status page + JSON summary) |
 | `Admin:Path` | `/admin/status` | Runtime status JSON summary path |
+| `Admin:DashboardEnabled` | `true` | Enable `/admin` read-only status page (human-readable HTML, reuses status endpoint redaction) |
+| `Admin:DashboardPath` | `/admin` | Read-only status page path |
 | `Admin:ReloadEnabled` | `true` | Enable config hot-reload endpoint (localhost only) |
 | `Admin:ReloadPath` | `/admin/reload` | Reload endpoint (POST; reloads RateLimit / IpFilter) |
+| `Logging:EventLog:Enabled` | `false` | Write Warning+ logs to the Windows Event Viewer (Application log) |
+| `Logging:EventLog:Source` | `DotNet.Yarp.Gateway` | Source name shown in Event Viewer |
+| `Logging:EventLog:MinLevel` | `Warning` | Minimum level written to the event log; silently ignored on non-Windows |
 | `LocationRewrite:Enabled` | `true` | Rewrite redirect Location |
 | `LocationRewrite:UseRequestHostAsPublic` | `true` | Replace backend absolute Location with request `scheme://host` (equiv `proxy_redirect default`) |
 | `LocationRewrite:Rules` | `[]` | Explicit prefix rewrite rules (Match → Replace) |
@@ -545,6 +555,20 @@ prefixes cannot grow memory without bound.
 `/admin/status` also includes a `governance` node with the same counters and per-bucket breaker
 states, so you can troubleshoot quickly without a Prometheus stack. Non-local callers only see a
 redacted summary (`lastError` and bucket names are omitted).
+
+**Read-only status page (`/admin`)**: renders the JSON above into human-readable cards
+(throughput, process, hot reload, governance counters, status-code distribution); the browser
+polls `/admin/status` every 5 seconds. The entire page is dependency-free inline HTML/CSS/JS
+with no CDN, suiting offline/intranet operations. It performs **GET only, embeds no data, and
+offers no write operations** — the browser fetches the status endpoint itself, so remote callers
+see exactly the same redaction as the API; the page cannot leak more. Set
+`Admin:DashboardEnabled=false` to disable it independently.
+
+**Windows Event Log** (`Logging:EventLog:Enabled=true`): writes Warning-and-above entries to the
+Application log in Event Viewer (source defaults to `DotNet.Yarp.Gateway`), satisfying the
+"errors go to Event Viewer, no need to dig through files" operations habit. Implemented via
+`advapi32` P/Invoke — **zero new NuGet packages, the two-package rule holds**. Off by default,
+Warning+ only, and automatically skipped on non-Windows. It works alongside file logging without interference.
 
 ### 8.3 Configuration hot reload (equivalent to nginx -s reload)
 

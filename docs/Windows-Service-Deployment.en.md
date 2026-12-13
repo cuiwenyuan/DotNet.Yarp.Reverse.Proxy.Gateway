@@ -376,10 +376,19 @@ no configuration change needed.
 | `Log\*.log` | XTrace runtime log, including "gateway started / stopping" lifecycle lines |
 | Startup diagnostics (console / log) | "listening endpoint configured: https://… (subject, thumbprint, validity)" and "drain window N s" — the first lines to read when TLS misbehaves |
 | Event Viewer → Windows Logs → Application | install/start failures |
+| Event Viewer (opt-in) | runtime Warning/Error entries (source `DotNet.Yarp.Gateway`) — see below |
+| `GET /admin` | human-readable read-only status page (throughput, memory, hot reload, rate limit / breaker / cache / retry, status codes), auto-refreshing |
 | `GET /admin/status` | `hotReload.lastError` explains rejected config |
 
+**Also log errors to Event Viewer** (optional): set `Logging:EventLog:Enabled=true` in
+`appsettings.json`; the gateway then writes Warning-and-above entries to the Application log
+(source `DotNet.Yarp.Gateway`, overridable via `Logging:EventLog:Source`). Off by default,
+Warning+ only, implemented through the system `advapi32` with **no new NuGet dependency**.
+This lets operators filter by source in Event Viewer instead of digging through `Log\` files first;
+it runs alongside file logging without replacing it. Automatically skipped on non-Windows.
+
 Order: check `Log\` for "gateway started" → check the logged `Content root path` points at the
-publish directory → check `hotReload` on `/admin/status`.
+publish directory → open `GET /admin` for a live overview → check `hotReload` on `/admin/status`.
 
 > Under a service the working directory is `C:\Windows\System32`. The host pins ContentRoot to the
 > application directory, so `appsettings.json` is always found. If you change the startup path,

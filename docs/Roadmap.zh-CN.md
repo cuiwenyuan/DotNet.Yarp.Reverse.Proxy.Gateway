@@ -119,15 +119,16 @@ S3 视压测环境而定。
 | **gRPC（已完成 2026-12-01）** | 手写 gRPC stub（真 protobuf 帧 + HTTP/2 trailer，零新增 NuGet）；`GatewayBench` 加 `--mode grpc`，`GatewayBenchBackend` 加四条 gRPC 方法；`scripts/grpc-benchmark.ps1`；`Gateway:Tls.Endpoints[].Protocols` 支持 h2c | 一元：直连 102,813 vs 网关 35,835 rpc/s（34.9%）、P50 +0.557 ms；单连接 32 路 = 多连接 97.6%；服务端流 328k msg/s、双向流 166k msg/s；1MB 243.1 MB/s；`grpc-status` 与 trailers-only 错误全数透传。见[性能基线第 8 节](Performance-Baseline.zh-CN.md#8-grpc手写协议-stub-下的-h2-多路复用与-trailer2026-12-01) |
 | **路径标签基数（已完成 2026-12-02）** | 新增 `Metrics.MaxPathLabels`（默认 1000）与 `gateway_metrics_path_labels{,_overflow_total}`；`scripts/pathlabels-benchmark.ps1` + `pathlabels.appsettings.json` | 修复前 100 万标签 → `/metrics` 42.84 MB / 抓取 150 秒；修复后稳定 1002 个标签、0.07 MB / 300 ms，见[性能基线第 5.5 节](Performance-Baseline.zh-CN.md#55-路径标签基数一个真实的无界增长点2026-12-02) |
 | **NewLife 依赖升级（已完成 2026-12-02）** | `NewLife.Core` 12.0.2026.1024 → 12.1.2026.1201，`NewLife.Agent` 10.18.2026.1024 → 10.19.2026.1201；适配 Agent 10.19「StartWork 后台执行 + 面板全量鉴权」 | 三目标框架构建与 45 项门禁通过；服务宿主补 Start/Stop 互斥，避免后台启动与停止竞态；面板仍默认关闭 |
+| **只读状态页 + Windows 事件日志（已完成 2026-12-13）** | 竞品对标后选的两项「零依赖强化护城河」：①`/admin` 只读状态页（内联 HTML/CSS/JS，轮询 `/admin/status`，复用脱敏，GET-only 无数据无写操作，`Admin:DashboardEnabled` 可关）②`Logging:EventLog` 用 `advapi32` P/Invoke 把 Warning+ 写入事件查看器，默认关、非 Windows 自动跳过 | 45→47 项门禁通过；`/admin` 冒烟返回 HTML+CSP、JS `node --check` 通过；两包铁律不变 |
 | **性能空白（仍已知未覆盖）** | 真实 SCM 服务形态压测 | 见下节"待评估"；不在 P0–P2 范围内，属"从没测过"而非"没做完" |
 
 ## 3. 待评估（有想法，未定）
 
 | 项 | 价值 | 前置条件 |
 | --- | --- | --- |
-| Windows 事件日志输出 | 运维习惯：错误进事件查看器，不必翻文件 | 需要额外包（`Microsoft.Extensions.Logging.EventLog`）或用 `EventLog.WriteEntry` P/Invoke；都与"少包"取向冲突，需权衡 |
+| ~~Windows 事件日志输出~~ ✅ 已完成 | 用 `advapi32` P/Invoke 实现，零新增 NuGet，不破坏两包铁律；Warning+ 默认关 | 见第 2 节；文档见部署指南第 9 节 |
 | 轻量 WAF（规则集） | 补 SQL 注入/XSS/路径穿越的基础拦截 | 规则来源与误报率需先验证；纯自研成本高 |
-| 只读 Dashboard 状态页 | 把 `/admin/status` + `/metrics` 变成人看得懂的页面 | 与 Agent 面板职责重叠，先想清楚"给谁看" |
+| ~~只读 Dashboard 状态页~~ ✅ 已完成 | 定位为「网关运行状态」页（吞吐/内存/热重载/治理），与 Agent 的「进程管理」面板职责分开；浏览器轮询 `/admin/status`，复用其脱敏 | 见第 2 节 |
 | ~~gRPC 专项验证~~ ✅ 已完成 | 手写 stub 绕开 `Grpc.AspNetCore`，不增 NuGet；结论见"性能基线"第 8 节 | — |
 | ~~自管 TLS / HTTP/2 下的吞吐~~ ✅ 已完成 | TLS 掉 12.3%、h2 补回 98.5%、1MB 1,306 MB/s；结论见"性能基线"第 6 节 | — |
 | 真实 SCM 服务形态压测 | 压测全是 console 直跑；服务模式下 LocalSystem→低权限账户、无控制台、`ContentRoot=AppContext.BaseDirectory`，线程池与 GC 行为可能不同 | 需真机 + 按部署文档第 7 节手工改低权限账户（不再依赖脚本） |

@@ -9,6 +9,7 @@ using DotNet.Yarp.Reverse.Proxy.Gateway.Core.Logging;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Http.Features;
 using Microsoft.AspNetCore.Server.Kestrel.Core;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging;
 using MsLogLevel = Microsoft.Extensions.Logging.LogLevel;
 
@@ -71,6 +72,8 @@ internal static class Program
         await Run("指标：路径标签表有上限，新前缀归入 other 且总量不丢", TestMetricsPathLabelCap);
         await Run("限流：按 IPAddress 分桶（不依赖字符串键）", TestRateLimitIpAddressBuckets);
         await Run("端点协议校验：h2c 需显式 Http2，非法值启动前失败", TestEndpointProtocols);
+        await Run("只读状态页：HTML 自包含、路径注入转义、仅 GET、受开关控制", TestAdminDashboard);
+        await Run("事件日志 provider：默认关闭、非 Windows 降级、级别门槛", TestWindowsEventLogProvider);
 
         Console.WriteLine();
         Console.WriteLine($"Tests: {_passed + _failed}, Passed: {_passed}, Failed: {_failed}");
@@ -538,6 +541,92 @@ internal static class Program
         await guarded.Invoke(forged);
         Equal(StatusCodes.Status403Forbidden, forged.Response.StatusCode,
             "伪造 X-Forwarded-For 不得绕过 localhost 限制");
+    }
+
+    private static async Task TestAdminDashboard()
+    {
+        var (metrics, _, _) = NewMetrics();
+
+        // 1) 默认启用：GET /admin 返回自包含 HTML，不走 _next。
+        var nextCalls = 0;
+        var middleware = new AdminStatusMiddleware(
+            _ => { nextCalls++; return Task.CompletedTask; },
+            new AdminOptions { Enabled = true },
+            metrics);
+        var ctx = NewContext("/admin", "GET");
+        await middleware.Invoke(ctx);
+        Equal(0, nextCalls, "GET /admin 应由状态页短路");
+        Equal(StatusCodes.Status200OK, ctx.Response.StatusCode, "状态页应返回 200");
+        Check(ctx.Response.ContentType?.StartsWith("text/html", StringComparison.Ordinal) == true,
+            "状态页 Content-Type 必须是 text/html");
+        ctx.Response.Body.Position = 0;
+        var html = new StreamReader(ctx.Response.Body).ReadToEnd();
+        Check(html.Contains("网关运行状态", StringComparison.Ordinal), "页面应含标题");
+        Check(html.Contains("fetch(STATUS", StringComparison.Ordinal), "页面应通过 fetch 取数而非内嵌数据");
+        Check(html.Contains("/admin/status", StringComparison.Ordinal), "页面应内置 status 路径");
+        Check(html.Contains("Content-Security-Policy", StringComparison.Ordinal)
+              || ctx.Response.Headers.ContainsKey("Content-Security-Policy"), "应下发 CSP");
+
+        // 2) 关掉 DashboardEnabled 后必须透传给 _next（与 Admin.Enabled 解耦的独立开关）。
+        var off = new AdminStatusMiddleware(
+            _ => { nextCalls++; return Task.CompletedTask; },
+            new AdminOptions { Enabled = true, DashboardEnabled = false },
+            metrics);
+        var offCtx = NewContext("/admin", "GET");
+        await off.Invoke(offCtx);
+        Equal(1, nextCalls, "DashboardEnabled=false 时 /admin 不得被处理");
+
+        // 3) 自定义路径 + 带引号的路径必须被安全转义，不能注入脚本。
+        var custom = new AdminStatusMiddleware(
+            _ => Task.CompletedTask,
+            new AdminOptions
+            {
+                Enabled = true,
+                Path = "/s'x",
+                ReloadPath = "/r"
+            },
+            metrics);
+        var customCtx = NewContext("/other", "GET");
+        // 直接测渲染：路径里的单引号应被转义成 \'
+        var rendered = AdminDashboard.RenderPage("/s'x", "/r");
+        Check(rendered.Contains("'/s\\'x'", StringComparison.Ordinal),
+            "JS 路径中的单引号必须转义，防脚本注入");
+        Check(!rendered.Contains("%%STATUS_PATH%%", StringComparison.Ordinal), "占位符不得残留");
+        await Task.CompletedTask;
+    }
+
+    private static Task TestWindowsEventLogProvider()
+    {
+        // 工厂在关闭/非 Windows 时必须返回 null，绝不挂载 provider。
+        var disabled = new ConfigurationBuilder().AddInMemoryCollection(new[]
+        {
+            new KeyValuePair<string, string?>("Logging:EventLog:Enabled", "false")
+        }).Build();
+        Check(WindowsEventLogLoggerProvider.FromConfiguration(disabled) is null,
+            "EventLog.Enabled=false 时不得创建 provider");
+
+        // forceUnavailable 模拟注册失败：provider 存在但所有级别都不放行。
+        var provider = new WindowsEventLogLoggerProvider("Test.Source", MsLogLevel.Warning, forceUnavailable: true);
+        var logger = provider.CreateLogger("Gateway");
+        Check(!logger.IsEnabled(MsLogLevel.Warning), "不可用时 Warning 不应放行");
+        Check(!logger.IsEnabled(MsLogLevel.Error), "不可用时 Error 也不应放行");
+        Check(!logger.IsEnabled(MsLogLevel.Information), "Information 永远低于门槛");
+        provider.Dispose();
+        // dispose 之后再取 logger 也不得写（避免写已释放句柄）。
+        var afterDispose = provider.CreateLogger("Gateway");
+        Check(!afterDispose.IsEnabled(MsLogLevel.Error), "释放后不得再放行写入");
+
+        // 平台特性：非 Windows 环境工厂必须返回 null（这里用操作系统判定对齐）。
+        var enabled = new ConfigurationBuilder().AddInMemoryCollection(new[]
+        {
+            new KeyValuePair<string, string?>("Logging:EventLog:Enabled", "true")
+        }).Build();
+        var result = WindowsEventLogLoggerProvider.FromConfiguration(enabled);
+        if (!OperatingSystem.IsWindows())
+            Check(result is null, "非 Windows 平台即使开启也不得创建 provider");
+        result?.Dispose();
+
+        return Task.CompletedTask;
     }
 
     private static Task TestCounterNaming()

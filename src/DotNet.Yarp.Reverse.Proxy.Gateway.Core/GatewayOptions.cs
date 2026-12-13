@@ -469,6 +469,15 @@ public class AdminOptions
     /// <summary>运行状态 JSON 摘要路径，默认 /admin/status。</summary>
     public string Path { get; set; } = "/admin/status";
 
+    /// <summary>
+    /// 是否启用只读状态页（人看得懂的 HTML，浏览器端轮询 Path 取数）。默认开启。
+    /// 页面本身不含任何数据，远端访问时能看到的信息量由 Path 端点的脱敏规则决定。
+    /// </summary>
+    public bool DashboardEnabled { get; set; } = true;
+
+    /// <summary>只读状态页路径，默认 /admin。</summary>
+    public string DashboardPath { get; set; } = "/admin";
+
     /// <summary>是否启用配置热重载端点（POST，仅 localhost 可调用）。</summary>
     public bool ReloadEnabled { get; set; } = true;
 

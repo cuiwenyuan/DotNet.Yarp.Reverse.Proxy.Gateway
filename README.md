@@ -62,8 +62,8 @@ CI/CD 与日志体系。本项目用**纯 .NET** 实现一套可托管在 IIS �
 | 非服务化 | IIS 应用池托管：开机自启、崩溃自动回收重启 |
 | 端口被占用 / 与 IIS 抢 443 | 网关即 IIS 托管，不存在 nginx 与 IIS 抢端口的场景；443 绑定由 IIS 统一管理、冲突可视化 |
 | 配置易错 | `--test-config` 预检（等价 `nginx -t`）+ `POST /admin/reload` 在线热重载 |
-| 无内置监控 | `/metrics`（Prometheus）+ `/health` + `/admin/status` |
-| 无管理 API | `/admin/status` + `/admin/reload` 管理端点 |
+| 无内置监控 | `/metrics`（Prometheus）+ `/health` + `/admin/status` + `/admin` 只读状态页 |
+| 无管理 API | `/admin/status` + `/admin/reload` 管理端点 + `/admin` 人可读状态页 |
 | 生态割裂 | 纯 .NET：与 CI/CD、密钥库、日志体系同生态 |
 
 ## 2. 功能特性
@@ -88,7 +88,7 @@ CI/CD 与日志体系。本项目用**纯 .NET** 实现一套可托管在 IIS �
 | 响应缓存 | 内存缓存 GET/HEAD 200 响应（TTL 可配） | `proxy_cache` |
 | 安全响应头 | X-Frame-Options / nosniff / CSP / Referrer-Policy 等 | SecurityHeaders 插件 |
 | 监控指标 | `/metrics`（Prometheus 文本：请求量/耗时/状态码 + 限流/并发/熔断/缓存/重试治理指标）+ `/health` 存活探针 | `stub_status` |
-| 管理状态端点 | `/admin/status`（JSON 摘要）+ `POST /admin/reload`（localhost 热重载治理配置） | nginx plus API |
+| 管理状态端点 | `/admin`（只读状态页）+ `/admin/status`（JSON 摘要）+ `POST /admin/reload`（localhost 热重载治理配置） | nginx plus API |
 | 配置预检 | `--test-config` 启动前校验配置（唯一性/地址合法性/transforms 由 YARP 自身校验），失败返回非零退出码 | `nginx -t` |
 | 请求链路 ID | 生成/透传 `X-Request-ID`，贯穿 proxy log、access log 与 XTrace，响应头回写 | `$request_id` / `X-Request-ID` |
 | 上游超时控制 | 连接超时 + 集群 ActivityTimeout | `proxy_connect_timeout` / `proxy_read_timeout` |
@@ -254,7 +254,12 @@ DotNet.Yarp.Reverse.Proxy.Gateway/   # 仓库根（本地工作目录名可能�
 │   │   ├── ResponseCacheMiddleware.cs    # 响应缓存中间件（proxy_cache）
 │   │   ├── SecurityHeadersMiddleware.cs  # 安全响应头中间件
 │   │   ├── GatewayMetrics.cs             # 监控指标采集器 + /metrics /health 中间件
-│   │   ├── AdminStatusMiddleware.cs      # 管理端点（/admin/status + POST /admin/reload）
+│   │   ├── AdminStatusMiddleware.cs      # 管理端点（/admin 状态页 + /admin/status + POST /admin/reload）
+│   │   ├── AdminDashboard.cs             # 只读状态页 HTML（内联 CSS/JS，浏览器轮询 status）
+│   │   ├── Logging/
+│   │   │   ├── XTraceLoggerAdapter.cs    # NewLife XTrace -> ILoggerFactory
+│   │   │   ├── NewLifeFileLoggerProvider.cs  # 文件日志 provider
+│   │   │   └── WindowsEventLogLoggerProvider.cs  # Windows 事件日志（Warning+，默认关闭）
 │   │   ├── GatewayConfigReloader.cs      # 治理配置热重载器（RateLimit/IpFilter）
 │   │   ├── LocationRewriteMiddleware.cs   # 重定向 Location 改写
 │   │   ├── ProxyLoggingMiddleware.cs      # 请求/响应详情日志
@@ -445,10 +450,15 @@ DotNet.Yarp.Reverse.Proxy.Gateway/   # 仓库根（本地工作目录名可能�
 | `Metrics:MaxPathLabels` | `1000` | 路径标签上限；超出后新前缀归入 `path="other"`，总量不丢，防止扫描器把 `/metrics` 撑到几十 MB |
 | `HttpTimeout:Enabled` | `true` | 是否启用上游连接超时 |
 | `HttpTimeout:ConnectSeconds` | `10` | 到后端 TCP 连接超时（秒）；单请求活动超时用集群 `HttpRequest.ActivityTimeout` |
-| `Admin:Enabled` | `true` | 是否启用管理端点 |
+| `Admin:Enabled` | `true` | 是否启用管理端点（含状态页与 JSON 摘要） |
 | `Admin:Path` | `/admin/status` | 运行状态 JSON 摘要路径 |
+| `Admin:DashboardEnabled` | `true` | 是否启用 `/admin` 只读状态页（人可读 HTML，复用 status 端点脱敏） |
+| `Admin:DashboardPath` | `/admin` | 只读状态页路径 |
 | `Admin:ReloadEnabled` | `true` | 是否启用配置热重载端点（仅 localhost） |
 | `Admin:ReloadPath` | `/admin/reload` | 热重载端点路径（POST，重载 RateLimit / IpFilter） |
+| `Logging:EventLog:Enabled` | `false` | 是否把 Warning+ 日志写入 Windows 事件查看器（Application 日志） |
+| `Logging:EventLog:Source` | `DotNet.Yarp.Gateway` | 事件查看器里显示的来源名 |
+| `Logging:EventLog:MinLevel` | `Warning` | 写入事件日志的最低级别；非 Windows 自动忽略 |
 | `LocationRewrite:Enabled` | `true` | 是否改写重定向 Location |
 | `LocationRewrite:UseRequestHostAsPublic` | `true` | 用请求自身 `scheme://host` 替换后端绝对 Location（等价 `proxy_redirect default`） |
 | `LocationRewrite:Rules` | `[]` | 显式前缀替换规则（Match → Replace） |
@@ -516,6 +526,10 @@ DotNet.Yarp.Reverse.Proxy.Gateway/   # 仓库根（本地工作目录名可能�
 基础流量指标为 `gateway_requests_total`、`gateway_requests_inflight`、`gateway_request_duration_ms_total`、`gateway_request_duration_ms_max`（counter 以 `_total` 结尾，符合 Prometheus 规范）。熔断分桶有硬上限 512，超限路径归入 `__overflow__` 桶并按 30 分钟空闲回收，避免任意 URL 前缀导致无界增长。
 
 `/admin/status` 同步增加 `governance` 节点（限流/并发/熔断/缓存/重试计数与各熔断分桶状态），便于不接 Prometheus 时快速排障；非本机请求只返回摘要，`lastError` 与分桶名会脱敏。
+
+**只读状态页 `/admin`**：把上面的 JSON 渲染成人看得懂的卡片（吞吐、进程、热重载、治理计数、状态码分布），浏览器每 5 秒轮询 `/admin/status` 自动刷新。整页是零依赖的内联 HTML/CSS/JS，不引任何 CDN，适合离线/内网运维。它**只做 GET、不含任何数据、不提供写操作**——数据由浏览器现场去请求 status 端点，因此远端访问时看到的脱敏级别与 API 完全一致，不会因为多了一个页面而泄露更多；`Admin:DashboardEnabled=false` 可单独关闭它。
+
+**Windows 事件日志**（`Logging:EventLog:Enabled=true`）：把 Warning 及以上级别的日志写入事件查看器的 Application 日志（来源默认为 `DotNet.Yarp.Gateway`），满足"错误进事件查看器、不必翻文件"的运维习惯。用 `advapi32` 的 P/Invoke 实现，**零新增 NuGet、不破坏两包铁律**；默认关闭、只收 Warning+、非 Windows 平台自动跳过。与文件日志并行工作，互不影响。
 
 ### 8.3 配置热重载（等价 nginx -s reload）
 

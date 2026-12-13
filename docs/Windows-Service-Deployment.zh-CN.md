@@ -374,10 +374,18 @@ openssl s_client -connect localhost:443 -servername api.example.com | openssl x5
 | `Log\*.log`（发布目录）         | XTrace 运行日志（含「网关已启动 / 正在停止网关」等服务生命周期记录） |
 | 启动诊断（控制台 / 日志）            | 「监听端点已配置：https://…（证书主题、指纹、有效期）」与「排空窗口 N 秒」——TLS 出问题先看这几行 |
 | 事件查看器 → Windows 日志 → 应用程序 | 服务安装/启动失败（来源含 `YarpGateway`）            |
+| 事件查看器（可选开启）            | 网关运行期的 Warning/Error（来源 `DotNet.Yarp.Gateway`）——见下方事件日志小节 |
+| `GET /admin`              | 人可读的只读状态页（吞吐、内存、热重载、限流/熔断/缓存/重试、状态码分布），浏览器自动刷新 |
 | `GET /admin/status`       | `hotReload.lastError` 看配置被闸门拒绝的原因       |
 
+**把错误也写进事件查看器**（可选）：在 `appsettings.json` 设
+`Logging:EventLog:Enabled=true`，网关会把 Warning 及以上日志写进事件查看器的
+Application 日志（来源 `DotNet.Yarp.Gateway`，可用 `Logging:EventLog:Source` 改）。默认关闭、
+只收 Warning+，用系统 `advapi32` 实现，**不新增任何 NuGet**。这样运维排错时不必先翻 `Log\` 文件，
+直接在事件查看器里按来源过滤即可；与文件日志并行、互不替代。非 Windows 平台自动跳过。
+
 **排错顺序**：先看 `Log\` 里有没有「网关已启动」→ 再看 `Content root path` 是否指向发布目录  
-→ 最后看 `/admin/status` 的 `hotReload` 与降级字段。
+→ 需要实时概览就打开 `GET /admin` → 最后看 `/admin/status` 的 `hotReload` 与降级字段。
 
 > 服务模式下当前工作目录是 `C:\Windows\System32`。宿主已显式把 ContentRoot 指向程序目录，  
 > 因此 `appsettings.json` 一定能被读到；若你自行改了启动方式，务必确认日志里的  
