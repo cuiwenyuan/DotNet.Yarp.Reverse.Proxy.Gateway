@@ -7,7 +7,7 @@ namespace DotNet.Yarp.Reverse.Proxy.Gateway.Core;
 /// </summary>
 public sealed class WafThreat
 {
-    /// <summary>威胁类别：SQL注入 / XSS / 路径遍历 / 命令注入 / 文件包含 / 扫描器 / 蜜罐探测 / 危险后缀 / 协议异常 / Log4j / XXE / SSRF / 反序列化。</summary>
+    /// <summary>威胁类别：SQL注入 / XSS / 路径遍历 / 命令注入 / 文件包含 / 扫描器 / 蜜罐探测 / 危险后缀 / 协议异常 / Log4j / XXE / SSRF / 反序列化 / NemesIIS。</summary>
     public string Category { get; set; } = string.Empty;
 
     /// <summary>命中的特征名或规则说明。</summary>
@@ -29,12 +29,31 @@ public sealed class WafThreat
 /// 内置 WAF 威胁特征库，移植自 NewLife.Cube 6.17.2026.1202 的 ThreatDetector。
 /// 仅用 BCL（Regex/Uri），不引用 NewLife.Cube 或其任何 NuGet 依赖。
 ///
-/// 检测顺序按开销从低到高：协议异常 → 蜜罐路径 → 扫描器 UA → 攻击载荷（Url/Body）；
+/// 检测顺序按开销从低到高：协议异常 → NemesIIS 专用特征 → 蜜罐路径 → 扫描器 UA → 攻击载荷（Url/Body）；
 /// 检出即返回首个命中。误报控制沿用 Cube 思路：以组合式特征为主，避免宽泛关键词。
 /// </summary>
 public static class WafDetector
 {
     private static readonly TimeSpan RegexTimeout = TimeSpan.FromMilliseconds(100);
+
+    /// <summary>
+    /// NemesIIS（CVE-2026-142748）专用特征，本库自研补充（Cube 原库无）。
+    /// 2026-12 披露的 .NET Framework 经典 ASP.NET 编译期 VB 注入，已入 CISA KEV 且在野利用：
+    /// 请求路径经三点穿越/冒号走私等 Gadget 送达 WinSxS 下的 default.aspx，编译时物理路径未转义
+    /// 写入 <c>#ExternalSource("…")</c>，弯引号（U+201C/U+201D/U+FF02）闭合字符串、
+    /// 行分隔符（U+2028/U+2029/U+0085）另起一行，注入的 VB.NET 静态构造函数执行任意命令。
+    /// 公开利用链中载荷/padding/WinSxS 锚点均可变，"弯引号 + ,1) + 行分隔符"这一逃逸对不可变（请求层不变量）。
+    /// 该洞不影响 ASP.NET Core，但网关后端常混布 .NET Framework 站点（含 Exchange/SharePoint/WSUS），
+    /// 作为虚拟补丁前置拦截。单独成组并在蜜罐检测之前检查：利用路径必含 .aspx 锚点，
+    /// 走通用管线会被"危险后缀"抢先命中，丢失 NemesIIS 归因。
+    /// </summary>
+    private static readonly (string Category, string Pattern, Regex Regex, int Level)[] NemesiisPatterns =
+    {
+        ("NemesIIS", "编译器逃逸对", R(@"[\u201C\u201D\uFF02]\s*,\s*1\s*\)\s*[\u2028\u2029\u0085]"), 2),
+        ("NemesIIS", "VB注入指令", R(@"(#externalsource\b|shared\s+sub\s+new)"), 2),
+        ("NemesIIS", "%u编码逃逸字符", R(@"%u201[cdf]|%u202[89]|%u0085|%uff02"), 2),
+        ("NemesIIS", "WinSxS锚点探测", R(@"(aspnet_webadmin|b03f5f7f11d50a3a)"), 2)
+    };
 
     /// <summary>扫描器 UA 指纹。都是明确的扫描/攻击工具，不含 curl 等通用客户端，避免误伤 API 调用。</summary>
     private static readonly string[] ScannerUas =
@@ -81,6 +100,8 @@ public static class WafDetector
         ("XSS", "iframe/object", R(@"<\s*(iframe|object|embed)\b"), 2),
         // 路径遍历
         ("路径遍历", "多级../", R(@"(\.\./){2,}"), 2),
+        // 三点穿越须在单级 ../ 之前：.../ 本身含 ../，否则会被单级规则抢先归因
+        ("路径遍历", "三点穿越", R(@"\.{3,}/"), 1),
         ("路径遍历", "单级../", R(@"\.\./"), 1),
         ("路径遍历", "编码../", R(@"%2e%2e"), 2),
         ("路径遍历", "敏感文件", R(@"(/etc/(passwd|shadow|hosts)|win\.ini|boot\.ini|/proc/self/environ)"), 2),
@@ -114,6 +135,11 @@ public static class WafDetector
         if (threat is not null) return threat;
 
         var decoded = UrlDecode(url);
+
+        // NemesIIS 特征优先归因：利用路径必含 .aspx 锚点，不提前查会被蜜罐"危险后缀"抢先（见 NemesiisPatterns 注释）
+        threat = MatchPatterns(decoded, "Url", NemesiisPatterns);
+        if (threat is not null) return threat;
+
         threat = DetectHoneypot(decoded);
         if (threat is not null) return threat;
 
@@ -129,6 +155,8 @@ public static class WafDetector
             var twice = UrlDecode(decoded);
             if (!string.Equals(twice, decoded, StringComparison.Ordinal))
             {
+                threat = MatchPatterns(twice, "Url", NemesiisPatterns);
+                if (threat is not null) return threat;
                 threat = MatchPatterns(twice, "Url");
                 if (threat is not null) return threat;
             }
@@ -136,12 +164,16 @@ public static class WafDetector
 
         if (!string.IsNullOrEmpty(body))
         {
-            threat = MatchPatterns(body, "Body");
+            threat = MatchPatterns(body, "Body", NemesiisPatterns);
+            if (threat is null) threat = MatchPatterns(body, "Body");
             if (threat is null)
             {
                 var bodyDecoded = UrlDecode(body);
                 if (!string.Equals(bodyDecoded, body, StringComparison.Ordinal))
-                    threat = MatchPatterns(bodyDecoded, "Body");
+                {
+                    threat = MatchPatterns(bodyDecoded, "Body", NemesiisPatterns);
+                    if (threat is null) threat = MatchPatterns(bodyDecoded, "Body");
+                }
             }
             if (threat is not null) return threat;
         }
@@ -207,11 +239,15 @@ public static class WafDetector
 
     /// <summary>攻击载荷正则匹配。单条正则超时则跳过，绝不让检测拖垮请求。</summary>
     private static WafThreat? MatchPatterns(string? text, string target)
+        => MatchPatterns(text, target, AttackPatterns);
+
+    private static WafThreat? MatchPatterns(
+        string? text, string target, (string Category, string Pattern, Regex Regex, int Level)[] patterns)
     {
         if (string.IsNullOrEmpty(text)) return null;
         if (text.Length > 65536) text = text[..65536];
 
-        foreach (var (category, pattern, regex, level) in AttackPatterns)
+        foreach (var (category, pattern, regex, level) in patterns)
         {
             Match match;
             try { match = regex.Match(text); }

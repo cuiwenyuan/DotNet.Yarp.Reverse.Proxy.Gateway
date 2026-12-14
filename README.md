@@ -247,7 +247,7 @@ DotNet.Yarp.Reverse.Proxy.Gateway/   # 仓库根（本地工作目录名可能�
 │   │   ├── CorsMiddleware.cs             # 跨域中间件
 │   │   ├── ApiKeyAuthMiddleware.cs        # 简易 API Key 认证（失败返回 401）
 │   │   ├── AspxBlockerMiddleware.cs      # 扩展名黑名单拦截（命中返回 403）
-│   │   ├── WafDetector.cs                # WAF 威胁特征库（移植 Cube，纯 BCL，28+ 条组合正则）
+│   │   ├── WafDetector.cs                # WAF 威胁特征库（移植 Cube + 自研 NemesIIS 特征，纯 BCL）
 │   │   ├── WafMiddleware.cs              # WAF 中间件 + 自动封禁状态（四级模式/豁免/指标）
 │   │   ├── IpAddressUtil.cs              # IP/CIDR 匹配工具（IPv4/IPv6）
 │   │   ├── IpFilterState.cs              # IP 黑白名单共享状态 + 中间件（可热重载）
@@ -599,11 +599,12 @@ curl -X POST http://127.0.0.1:8080/admin/rollback -H "Content-Type: application/
 
 ### 8.5 WAF 威胁检测（移植 NewLife.Cube 特征库，零新增包）
 
-NewLife.Cube 内置了一套实用的 WAF 特征库，但它挂在 XCode/缓存/数据库上，且自身依赖 7 个 NuGet。本项目**只移植检测核心**（`ThreatDetector` 的 28 条组合正则 + 29 个扫描器 UA + 34 个蜜罐路径 + 协议异常检测），用纯 BCL 重写，**不引用 NewLife.Cube 及其任何依赖**，两包铁律不变。
+NewLife.Cube 内置了一套实用的 WAF 特征库，但它挂在 XCode/缓存/数据库上，且自身依赖 7 个 NuGet。本项目**只移植检测核心**（`ThreatDetector` 的 28 条组合正则 + 29 个扫描器 UA + 34 个蜜罐路径 + 协议异常检测），用纯 BCL 重写，**不引用 NewLife.Cube 及其任何依赖**，两包铁律不变。在移植库之上，另自研补充了 **NemesIIS（CVE-2026-142748）** 专用特征组作为虚拟补丁。
 
-- **检测类别**：SQL 注入、XSS、路径遍历、命令注入、文件包含、Log4j、XXE、SSRF、反序列化、危险后缀、扫描器指纹、蜜罐探测、协议异常（空字节/双重编码/控制字符/超长 URL）。
+- **检测类别**：SQL 注入、XSS、路径遍历（含旧版三点穿越）、命令注入、文件包含、Log4j、XXE、SSRF、反序列化、危险后缀、扫描器指纹、蜜罐探测、协议异常（空字节/双重编码/控制字符/超长 URL）、NemesIIS。
 - **四级模式**（`Waf:Mode`）：`0` 关 / `1` 观察（只记指标和日志）/ `2` 拦截（Level≥2 返回 403）/ `3` 自动（默认观察，同 IP 在窗口内累计攻击达标后封禁，大范围攻击期间全局临时收紧，到期自动回落）。自动封禁用内存滑动窗口实现，不依赖数据库。
-- **误报控制**沿用 Cube 思路：组合式特征（如 `union\s+select`）而非宽泛关键词；UA 指纹只列攻击工具、不含 curl 等通用客户端；豁免路径/UA 支持 `*`；命中片段默认不写日志防敏感数据落盘。
+- **NemesIIS（CVE-2026-142748）虚拟补丁**：2026-12 披露的 .NET Framework 经典 ASP.NET 预认证 RCE（已入 CISA KEV，在野利用；ASP.NET Core 不受影响）。所有公开利用链在请求层的**不变量**是编译器逃逸对——弯引号（U+201C/U+201D/U+FF02）闭合 `#ExternalSource("…")` 字符串、`,1)`、行分隔符（U+2028/U+2029/U+0085）另起一行注入 VB 代码——此外还有 `Shared Sub New` / `#ExternalSource` 载荷指令、`%u` 编码变体与 WinSxS `aspnet_webadmin` 锚点探测。该组特征在蜜罐检测**之前**单独检查，使锚定在 `.aspx` 的利用被正确归因到 NemesIIS 而非通用"危险后缀"；同时覆盖 Gadget A 使用的旧版路径处理三点 `...` 穿越。
+- **误报控制**沿用 Cube 思路：组合式特征（如 `union\s+select`）而非宽泛关键词；UA 指纹只列攻击工具、不含 curl 等通用客户端；豁免路径/UA 支持 `*`；命中片段默认不写日志防敏感数据落盘。弯引号单独作为搜索关键词出现（无 `,1)` + 行分隔符链）不会触发 NemesIIS 规则。
 - **流式安全**：默认只扫 URL 和 UA（零缓冲成本）；请求体扫描 `Waf:ScanBody` **默认关闭**——读取请求体会缓冲并破坏 SSE/WebSocket/gRPC 语义，确需开启时仅扫小体积文本（`MaxBodyBytes`，硬顶 64KB）。
 - 命中即在治理链最前短路，不进入限流/认证/YARP；指标见 `gateway_waf_*`，`/admin/status` 的 `governance.waf` 显示当前模式、封禁 IP 数与全局收紧状态。
 

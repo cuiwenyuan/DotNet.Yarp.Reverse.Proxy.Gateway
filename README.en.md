@@ -269,7 +269,7 @@ DotNet.Yarp.Reverse.Proxy.Gateway/   # Repo root (local work dir may be named Do
 │   │   ├── CorsMiddleware.cs             # CORS middleware
 │   │   ├── ApiKeyAuthMiddleware.cs        # Simple API Key auth (401 on failure)
 │   │   ├── AspxBlockerMiddleware.cs      # Extension blacklist block (403 on match)
-│   │   ├── WafDetector.cs                # WAF signature library (ported from Cube, pure BCL)
+│   │   ├── WafDetector.cs                # WAF signature library (ported from Cube + in-house NemesIIS rules, pure BCL)
 │   │   ├── WafMiddleware.cs              # WAF middleware + auto-block state (4 modes/exempt/metrics)
 │   │   ├── IpAddressUtil.cs              # IP/CIDR matching (IPv4/IPv6)
 │   │   ├── IpFilterState.cs              # IP allow/deny shared state + middleware (hot-reloadable)
@@ -638,11 +638,12 @@ curl -X POST http://127.0.0.1:8080/admin/rollback -H "Content-Type: application/
 
 ### 8.5 WAF threat detection
 
-NewLife.Cube has a built-in WAF signature library, but it is wired to XCode / caching / a database and Cube itself pulls in 7 NuGet packages. This project **ports only the detection core** (`ThreatDetector`'s 28 combined regexes, 29 scanner UAs, 34 honeypot paths, and protocol-anomaly checks) and rewrites it in pure BCL — **no reference to NewLife.Cube or any of its dependencies**; the two-package rule stands.
+NewLife.Cube has a built-in WAF signature library, but it is wired to XCode / caching / a database and Cube itself pulls in 7 NuGet packages. This project **ports only the detection core** (`ThreatDetector`'s 28 combined regexes, 29 scanner UAs, 34 honeypot paths, and protocol-anomaly checks) and rewrites it in pure BCL — **no reference to NewLife.Cube or any of its dependencies**; the two-package rule stands. On top of the ported library, a dedicated **NemesIIS (CVE-2026-142748)** signature set is added in-house as a virtual patch.
 
-- **Categories**: SQL injection, XSS, path traversal, command injection, file inclusion, Log4j, XXE, SSRF, deserialization, dangerous extensions, scanner fingerprints, honeypot probing, protocol anomalies (null bytes / double encoding / control chars / oversized URLs).
+- **Categories**: SQL injection, XSS, path traversal (including legacy three-dot traversal), command injection, file inclusion, Log4j, XXE, SSRF, deserialization, dangerous extensions, scanner fingerprints, honeypot probing, protocol anomalies (null bytes / double encoding / control chars / oversized URLs), NemesIIS.
 - **Four modes** (`Waf:Mode`): `0` off / `1` observe (metrics + logs only) / `2` block (Level ≥ 2 → 403) / `3` auto (observe by default; after repeated strikes from one IP within the window, block it; temporarily tighten globally during widespread attacks, then fall back). Auto-block uses an in-memory sliding window — no database.
-- **False-positive control** follows Cube: combined signatures (e.g. `union\s+select`) instead of broad keywords; UA fingerprints list only attack tools (curl is deliberately excluded); exempt paths/UAs support `*`; matched snippets are not logged by default to avoid sensitive data on disk.
+- **NemesIIS (CVE-2026-142748) virtual patch**: the December 2026 pre-auth RCE in classic ASP.NET on .NET Framework (CISA KEV, exploited in the wild; ASP.NET Core is not affected). The request-layer invariant of every public exploit chain is the compiler breakout pair — a curly quote (U+201C/U+201D/U+FF02) closing the `#ExternalSource("…")` string, `,1)`, then a line separator (U+2028/U+2029/U+0085) starting a new VB line — plus `Shared Sub New` / `#ExternalSource` payload keywords, `%u`-encoded variants and WinSxS `aspnet_webadmin` anchor probing. These signatures are checked **before** honeypot matching so exploits anchored on `.aspx` are attributed to NemesIIS rather than the generic dangerous-extension rule. It also detects the generic legacy-path `...` traversal used by gadget A.
+- **False-positive control** follows Cube: combined signatures (e.g. `union\s+select`) instead of broad keywords; UA fingerprints list only attack tools (curl is deliberately excluded); exempt paths/UAs support `*`; matched snippets are not logged by default to avoid sensitive data on disk. Curly quotes appearing alone as search keywords (without the `,1)` + line-separator chain) do not trigger NemesIIS rules.
 - **Streaming safety**: by default only URL and UA are scanned (zero buffering cost). Body scanning (`Waf:ScanBody`) is **off by default** — reading the body buffers it and breaks SSE/WebSocket/gRPC streaming; when enabled it scans only small text payloads (`MaxBodyBytes`, hard cap 64 KB).
 - A hit short-circuits at the front of the governance chain, before rate limiting, auth and YARP. Metrics are in `gateway_waf_*`; `/admin/status` → `governance.waf` shows the current mode, blocked IP count and global-tightening state.
 

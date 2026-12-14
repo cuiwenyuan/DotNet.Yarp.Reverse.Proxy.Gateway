@@ -1945,6 +1945,36 @@ internal static class Program
         Check(WafDetector.Detect("/proxy?url=http://169.254.169.254/latest/meta-data/")?.Category == "SSRF",
             "云元数据地址应命中 SSRF");
 
+        // NemesIIS（CVE-2026-142748）：编译器逃逸对（弯引号 + ,1) + 行分隔符）
+        // Searchlight 公开利用链形态，含 .aspx 锚点，必须优先归因为 NemesIIS 而非"危险后缀"
+        var nemesiis = WafDetector.Detect(
+            "/(X(A))/:%E2%80%9D,1)%E2%80%A8%23If%20P=0%E2%80%A8End%20Sub%E2%80%A8Shared%20Sub%20New/default.aspx/");
+        Check(nemesiis is not null && nemesiis.Category == "NemesIIS" && nemesiis.Pattern == "编译器逃逸对",
+            "NemesIIS 编译器逃逸对应优先命中并正确归因");
+        Check(nemesiis!.Level == 2, "NemesIIS 命中应为拦截级 Level 2");
+
+        // 解码后的原始字符形态（U+2029 变体）
+        Check(WafDetector.Detect("/x?q=\u201D,1)\u2029Shared Sub New")?.Category == "NemesIIS",
+            "原始字符形态的编译器逃逸对应命中");
+
+        // %u 编码变体：Uri 解码不处理 %uXXXX，特征需直接覆盖字面量
+        Check(WafDetector.Detect("/x?q=%u201d,1)%u2028")?.Category == "NemesIIS",
+            "%u 编码的逃逸字符应命中");
+
+        // WinSxS 锚点探测（扫描器枚举阶段，无 .aspx 也无逃逸对）
+        Check(WafDetector.Detect(
+            "/amd64_netfx4-aspnet_webadmin_b03f5f7f11d50a3a_4.0.15713.0_none_x/")?.Category == "NemesIIS",
+            "WinSxS aspnet_webadmin 锚点探测应命中");
+
+        // 误报边界：中文弯引号只作搜索关键词（无 ,1) 逃逸链与行分隔符）不应命中
+        Check(WafDetector.Detect("/search?q=%E2%80%9C%E4%BA%91%E6%9C%8D%E5%8A%A1%E2%80%9D") is null,
+            "普通中文弯引号搜索不应误报为 NemesIIS");
+
+        // 三点穿越（NemesIIS Gadget A 的通用形态）：记录级路径遍历
+        var dots = WafDetector.Detect("/a.../b");
+        Check(dots is not null && dots.Category == "路径遍历" && dots.Pattern == "三点穿越" && dots.Level == 1,
+            "三点穿越应命中为记录级路径遍历");
+
         // 误报边界：正常 JSON 请求体不应命中
         Check(WafDetector.Detect("/api", body: "{\"name\":\"张三\",\"age\":30}") is null,
             "普通业务 JSON 不应误报");
