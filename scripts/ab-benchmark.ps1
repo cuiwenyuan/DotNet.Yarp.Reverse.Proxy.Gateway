@@ -1,4 +1,4 @@
-# Interleaved A/B benchmark: alternate two gateway publish dirs against one backend.
+﻿# Interleaved A/B benchmark: alternate two gateway publish dirs against one backend.
 #
 # Why interleaved: a single-run comparison of the same build swings 30.9k-33.0k RPS on a 16-core box
 # (+-13% on the direct backend). That is enough to misreport a 5% change as a win or a regression.
@@ -32,8 +32,19 @@ try {
     Start-Sleep -Seconds 1
 
     $names = $Dirs.Split(",") | ForEach-Object { $_.Trim() } | Where-Object { $_ }
+    # 日志级别只认 Config/Core.config（appsettings 的 Logging 管不到 XTrace），统一调到 Warn。
+    foreach ($d in $names) {
+        $cfgPath = Join-Path (Join-Path $OutDir $d) "Config/Core.config"
+        if (Test-Path $cfgPath) {
+            $text = [System.IO.File]::ReadAllText($cfgPath, [System.Text.Encoding]::UTF8)
+            $text = [regex]::Replace($text, '<LogLevel>.*?</LogLevel>', '<LogLevel>Warn</LogLevel>')
+            [System.IO.File]::WriteAllText($cfgPath, $text, (New-Object System.Text.UTF8Encoding($false)))
+        }
+    }
     for ($r = 1; $r -le $Rounds; $r++) {
-        foreach ($d in $names) {
+        # 偶数轮反序执行，抵消"同一轮内先跑的变体占便宜/吃亏"的顺序偏差。
+        $order = if ($r % 2 -eq 0) { @($names)[($names.Count - 1)..0] } else { $names }
+        foreach ($d in $order) {
             $dir = Join-Path $OutDir $d
             $gw = Start-Process dotnet -ArgumentList @((Join-Path $dir "DotNet.Yarp.Reverse.Proxy.Gateway.Web.dll"), "--contentRoot", (Resolve-Path $dir).Path, "--urls", "http://127.0.0.1:$GatewayPort") -PassThru -WindowStyle Hidden
             try {

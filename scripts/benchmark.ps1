@@ -84,6 +84,16 @@ try {
 
         # 压测专用配置：放开限流、关闭缓存/熔断/热重载，避免测到的是治理开关而不是网关本身。
         Copy-Item "scripts/bench.appsettings.json" (Join-Path $OutDir "gateway/appsettings.json") -Force
+
+        # 日志级别只认 Config/Core.config（appsettings 的 Logging 管不到 XTrace）；
+        # 不调到 Warn，几万条 PROXY 行本身就会成为瓶颈并扭曲吞吐/延迟。
+        $coreCfg = Join-Path $OutDir "gateway/Config/Core.config"
+        if (Test-Path $coreCfg) {
+            $text = [System.IO.File]::ReadAllText($coreCfg, [System.Text.Encoding]::UTF8)
+            $text = [regex]::Replace($text, '<LogLevel>.*?</LogLevel>', '<LogLevel>Warn</LogLevel>')
+            [System.IO.File]::WriteAllText($coreCfg, $text, (New-Object System.Text.UTF8Encoding($false)))
+        }
+        Remove-Item (Join-Path $OutDir "gateway/Log") -Recurse -Force -ErrorAction SilentlyContinue
     }
 
     Write-Host "[2/4] 启动压测后端 $BackendPort ..." -ForegroundColor Yellow
