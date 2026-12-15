@@ -236,13 +236,14 @@ public class AdminStatusMiddleware
             return;
         }
 
+        var snapshots = _hotReload!.Snapshots.ListSnapshots();
         var payload = new
         {
             success = true,
-            enabled = _hotReload!.Snapshots.Enabled,
+            enabled = _hotReload.Snapshots.Enabled,
             directory = _hotReload.Snapshots.Directory,
-            count = _hotReload.Snapshots.ListSnapshots().Count,
-            snapshots = _hotReload.Snapshots.ListSnapshots()
+            count = snapshots.Count,
+            snapshots
         };
         context.Response.StatusCode = StatusCodes.Status200OK;
         context.Response.ContentType = "application/json";

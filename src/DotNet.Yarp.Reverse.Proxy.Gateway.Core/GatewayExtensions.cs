@@ -63,7 +63,8 @@ public static class GatewayExtensions
     public static IServiceCollection AddGatewayHotReload(
         this IServiceCollection services,
         string configPath,
-        Func<string, (bool ok, string? error)> validate)
+        Func<string, (bool ok, string? error)> validate,
+        Action<string>? onApplied = null)
     {
         services.AddSingleton(sp =>
         {
@@ -76,7 +77,7 @@ public static class GatewayExtensions
         var admin = sp.GetService<AdminOptions>();
         var snapshots = new ConfigSnapshotStore(configPath, admin?.ConfigAudit ?? new ConfigAuditOptions());
         return new GatewayHotReload(
-            configPath, options, rateLimitState, ipFilterState, concurrencyState, circuitRegistry, validate, snapshots, wafState);
+            configPath, options, rateLimitState, ipFilterState, concurrencyState, circuitRegistry, validate, snapshots, wafState, onApplied);
         });
         return services;
     }

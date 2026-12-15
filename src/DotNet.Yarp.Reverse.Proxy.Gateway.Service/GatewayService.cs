@@ -52,6 +52,11 @@ public sealed class GatewayService : ServiceBase
 
     public override void StartWork(String reason)
     {
+        // Agent 进程内 Restart 会再次调用 StartWork；旧实现只在 StopWork 里置 true、从不复位，
+        // 导致重启后 StartWork 误判"正在停止"而放弃启动。这里先复位，再构建。
+        // 若构建期间收到 StopWork，它会重新置 true，构建完成后的检查仍能拦住孤儿监听。
+        lock (_lifecycleGate) { _stopping = false; }
+
         base.StartWork(reason);
 
         WriteLog("正在启动网关，ContentRoot={0}，CurrentDirectory={1}",

@@ -1,3 +1,4 @@
+using System.Text;
 using DotNet.Yarp.Reverse.Proxy.Gateway.Core;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
@@ -42,7 +43,11 @@ public static class ConfigValidator
     /// </param>
     /// <param name="error">首个致命错误。</param>
     /// <param name="warnings">非致命提示（证书过期、配置了但不生效的节点等）。</param>
-    public static bool Validate(string configPath, Boolean validateTls, out string? error, out IReadOnlyList<string> warnings)
+    /// <param name="content">
+    /// 待校验的配置 JSON 文本；为 null 时从 <paramref name="configPath"/> 读取。
+    /// 热重载传入单次读到的文本，保证"校验的内容"就是"随后应用的同一份内容"，消除校验后换文件的窗口。
+    /// </param>
+    public static bool Validate(string configPath, Boolean validateTls, out string? error, out IReadOnlyList<string> warnings, string? content = null)
     {
         var notes = new List<string>();
         warnings = notes;
@@ -59,10 +64,20 @@ public static class ConfigValidator
                 return false;
             }
 
-            var builder = new ConfigurationBuilder()
-                .SetBasePath(Path.GetDirectoryName(configPath) ?? ".")
-                .AddJsonFile(Path.GetFileName(configPath), optional: false, reloadOnChange: false);
-            var config = builder.Build();
+            IConfiguration config;
+            if (content is null)
+            {
+                var builder = new ConfigurationBuilder()
+                    .SetBasePath(Path.GetDirectoryName(configPath) ?? ".")
+                    .AddJsonFile(Path.GetFileName(configPath), optional: false, reloadOnChange: false);
+                config = builder.Build();
+            }
+            else
+            {
+                config = new ConfigurationBuilder()
+                    .AddJsonStream(new MemoryStream(Encoding.UTF8.GetBytes(content)))
+                    .Build();
+            }
 
             // 1) 治理配置可绑定
             try

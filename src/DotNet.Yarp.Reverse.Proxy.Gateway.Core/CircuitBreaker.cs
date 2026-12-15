@@ -18,30 +18,40 @@ public enum CircuitBreakerState
 /// </summary>
 public sealed class CircuitBreaker
 {
+    /// <summary>最近一次请求访问标记（毫秒级单调时钟，供注册表回收空闲分桶）。</summary>
+    private const long TouchIntervalMs = 1000;
+
     private CircuitBreakerOptions _options;
     private readonly object _gate = new();
-    private CircuitBreakerState _state = CircuitBreakerState.Closed;
+    private int _state = (int)CircuitBreakerState.Closed;
     private int _failureCount;
     private long _openedAtTicks;
     private int _halfOpenInFlight;
     private long _probeGeneration;
-    private long _lastAccessTicks = DateTime.UtcNow.Ticks;
+    private long _lastAccessMs = Environment.TickCount64;
 
     public CircuitBreaker(CircuitBreakerOptions options) => _options = options;
 
     /// <summary>热重载：替换配置引用（不重置当前状态与在途探测计数）。</summary>
     public void ApplyOptions(CircuitBreakerOptions options) => Volatile.Write(ref _options, options);
 
-    /// <summary>最近一次请求访问时间（供注册表回收空闲分桶）。</summary>
-    internal long LastAccessTicks => Volatile.Read(ref _lastAccessTicks);
+    /// <summary>最近一次请求访问时间，毫秒级单调时钟（供注册表按空闲时长回收分桶）。</summary>
+    internal long LastAccessMs => Volatile.Read(ref _lastAccessMs);
 
-    /// <summary>标记本分桶刚被访问。</summary>
-    internal void Touch() => Volatile.Write(ref _lastAccessTicks, DateTime.UtcNow.Ticks);
-
-    public CircuitBreakerState State
+    /// <summary>
+    /// 标记本分桶刚被访问。高频请求下绝大多数调用只做一次读取、不写入共享缓存行，
+    /// 避免多核反复把彼此的缓存副本打失效（cache-line ping-pong）；1 秒精度足够空闲回收判定。
+    /// </summary>
+    internal void Touch()
     {
-        get { lock (_gate) return _state; }
+        var now = Environment.TickCount64;
+        if (now - Volatile.Read(ref _lastAccessMs) >= TouchIntervalMs)
+        {
+            Volatile.Write(ref _lastAccessMs, now);
+        }
     }
+
+    public CircuitBreakerState State => (CircuitBreakerState)Volatile.Read(ref _state);
 
     /// <summary>请求是否被允许进入；熔断打开时返回 false（快速失败）。兼容旧签名。</summary>
     public bool AllowRequest() => AllowRequest(out _);
@@ -53,11 +63,16 @@ public sealed class CircuitBreaker
     public bool AllowRequest(out long generation)
     {
         generation = 0;
+
+        // 快路径：Closed 状态下无条件放行，且无任何状态写入，无需要进锁。
+        // 与"刚在读状态后被并发转 Open"属同一竞态窗口，语义上等价于先拿到锁再通过。
+        if (Volatile.Read(ref _state) == (int)CircuitBreakerState.Closed) return true;
+
         lock (_gate)
         {
             // ApplyOptions 走 Volatile.Write；这里必须用 Volatile.Read 配对。
             var options = Volatile.Read(ref _options);
-            switch (_state)
+            switch ((CircuitBreakerState)_state)
             {
                 case CircuitBreakerState.Closed:
                     return true;
@@ -66,7 +81,7 @@ public sealed class CircuitBreaker
                     var openSpan = TimeSpan.FromSeconds(Math.Max(1, options.OpenSeconds)).Ticks;
                     if (DateTime.UtcNow.Ticks - _openedAtTicks >= openSpan)
                     {
-                        _state = CircuitBreakerState.HalfOpen;
+                        _state = (int)CircuitBreakerState.HalfOpen;
                         // 触发转换的这一请求本身就是第一个探测，必须计入配额，
                         // 否则半开期实际可放行 HalfOpenMaxRequests + 1 个请求。
                         _halfOpenInFlight = 1;
@@ -101,6 +116,14 @@ public sealed class CircuitBreaker
 
     private void Complete(long generation, bool success)
     {
+        // 快路径：Closed 且无累计失败时，成功回执没有任何状态要改（失败计数本就是 0），不进锁。
+        if (success && generation == 0
+            && Volatile.Read(ref _state) == (int)CircuitBreakerState.Closed
+            && Volatile.Read(ref _failureCount) == 0)
+        {
+            return;
+        }
+
         lock (_gate)
         {
             // 上一代半开探测的迟到结果必须丢弃：否则刚恢复 Closed 的熔断器会被旧探测打回 Open。
@@ -109,18 +132,18 @@ public sealed class CircuitBreaker
             if (success)
             {
                 _failureCount = 0;
-                if (_state == CircuitBreakerState.HalfOpen)
+                if (_state == (int)CircuitBreakerState.HalfOpen)
                 {
-                    _state = CircuitBreakerState.Closed;
+                    _state = (int)CircuitBreakerState.Closed;
                     _halfOpenInFlight = 0;
                 }
                 return;
             }
 
             var options = Volatile.Read(ref _options);
-            if (_state == CircuitBreakerState.HalfOpen)
+            if (_state == (int)CircuitBreakerState.HalfOpen)
             {
-                _state = CircuitBreakerState.Open;
+                _state = (int)CircuitBreakerState.Open;
                 _openedAtTicks = DateTime.UtcNow.Ticks;
                 _halfOpenInFlight = 0;
                 return;
@@ -129,7 +152,7 @@ public sealed class CircuitBreaker
             _failureCount++;
             if (_failureCount >= Math.Max(1, options.FailureThreshold))
             {
-                _state = CircuitBreakerState.Open;
+                _state = (int)CircuitBreakerState.Open;
                 _openedAtTicks = DateTime.UtcNow.Ticks;
                 _failureCount = 0;
             }

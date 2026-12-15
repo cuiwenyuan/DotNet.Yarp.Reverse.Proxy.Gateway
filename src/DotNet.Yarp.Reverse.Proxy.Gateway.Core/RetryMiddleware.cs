@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Runtime.ExceptionServices;
 using Microsoft.AspNetCore.Http;
 
@@ -31,6 +32,12 @@ public class RetryMiddleware
     /// </summary>
     private const Int32 MaxBufferBytes = 64 * 1024;
 
+    /// <summary>缓冲流对象池上限：避免高并发下无界保留对象（每个对象最多持有 64KB 缓冲）。</summary>
+    private const Int32 MaxPooledBuffers = 64;
+
+    private static readonly ConcurrentBag<PrefixBufferStream> BufferPool = new();
+    private static Int32 _pooledCount;
+
     private readonly RequestDelegate _next;
     private readonly RetryOptions _options;
     private readonly GatewayMetrics? _metrics;
@@ -57,7 +64,8 @@ public class RetryMiddleware
 
         _metrics?.RecordRetryRequest();
         var originalBody = context.Response.Body;
-        using var buffer = new PrefixBufferStream(originalBody, MaxBufferBytes, () => IsRetryableStatus(context.Response.StatusCode));
+        // 池化缓冲流：GET/HEAD 是热路径，复用对象与内存流，避免每请求两次堆分配。
+        var buffer = RentBuffer(originalBody, context);
         context.Response.Body = buffer;
 
         var attempt = 0;
@@ -104,15 +112,27 @@ public class RetryMiddleware
         finally
         {
             context.Response.Body = originalBody;
-            // 成功路径：把前缀缓冲里剩下的字节补写出去（流式路径下这里已经是空的）。
-            await buffer.FlushToInnerAsync();
+            if (lastError is null)
+            {
+                // 成功路径：把前缀缓冲里剩下的字节补写出去（流式路径下这里已经是空的）。
+                await buffer.FlushToInnerAsync();
+            }
+            else
+            {
+                // 失败路径：上游可能已写出一段前缀后才断连/超时。绝不能把这半截内容当成
+                // 成功响应发出去（客户端会收到一个被截断的 200）；直接丢弃并交给外层 500 兜底。
+                buffer.Reset();
+            }
+            ReturnBuffer(buffer);
         }
 
         if (retryExhausted) _metrics?.RecordRetryExhausted();
 
-        // 最终尝试仍抛异常（且不可重试/重试耗尽）时，向上层透传，交由外层日志中间件处理。
+        // 最终尝试仍抛异常（且不可重试/重试耗尽）时，向上层透传，交由外层日志/异常中间件处理。
         if (lastError is not null)
         {
+            // 响应头还没发出的话，清掉失败尝试遗留的状态码与响应头，避免外层 500 继承脏头。
+            if (!context.Response.HasStarted) TryResetResponse(context);
             _metrics?.RecordRetryFailure();
             // 保留原始堆栈，避免 throw ex 重写 StackTrace 影响排障。
             ExceptionDispatchInfo.Capture(lastError).Throw();
@@ -127,13 +147,37 @@ public class RetryMiddleware
             || HttpMethods.IsTrace(method);
     }
 
-    private bool IsRetryableStatus(int statusCode)
+    internal bool IsRetryableStatus(int statusCode)
     {
         if (statusCode == StatusCodes.Status500InternalServerError && !_options.RetryOnHttp500)
         {
             return false;
         }
         return Array.IndexOf(_options.RetryableStatusCodes, statusCode) >= 0;
+    }
+
+    private PrefixBufferStream RentBuffer(Stream inner, HttpContext context)
+    {
+        while (BufferPool.TryTake(out var pooled))
+        {
+            Interlocked.Decrement(ref _pooledCount);
+            pooled.Initialize(inner, this, context);
+            return pooled;
+        }
+        return new PrefixBufferStream(inner, MaxBufferBytes, this, context);
+    }
+
+    private static void ReturnBuffer(PrefixBufferStream buffer)
+    {
+        buffer.Detach();
+        if (Interlocked.Increment(ref _pooledCount) <= MaxPooledBuffers)
+        {
+            BufferPool.Add(buffer);
+        }
+        else
+        {
+            Interlocked.Decrement(ref _pooledCount);
+        }
     }
 
     /// <summary>
@@ -162,10 +206,11 @@ public class RetryMiddleware
 /// </summary>
 internal sealed class PrefixBufferStream : Stream
 {
-    private readonly Stream _inner;
     private readonly Int32 _limit;
-    private readonly Func<Boolean> _shouldBuffer;
     private readonly MemoryStream _buffer = new();
+    private Stream _inner;
+    private RetryMiddleware? _owner;
+    private HttpContext? _context;
 
     /// <summary>是否已切成直通（一旦直通就不能再重试）。</summary>
     private Boolean _passthrough;
@@ -173,11 +218,29 @@ internal sealed class PrefixBufferStream : Stream
     /// <summary>是否已经按响应状态码决定过模式（避免每次写入都重复判断）。</summary>
     private Boolean _modeDecided;
 
-    public PrefixBufferStream(Stream inner, Int32 limit, Func<Boolean> shouldBuffer)
+    public PrefixBufferStream(Stream inner, Int32 limit, RetryMiddleware owner, HttpContext context)
     {
         _inner = inner;
         _limit = limit;
-        _shouldBuffer = shouldBuffer;
+        _owner = owner;
+        _context = context;
+    }
+
+    /// <summary>从池中取出复用：重新绑定本次请求的目标流与上下文，并清空上一次的残余状态。</summary>
+    internal void Initialize(Stream inner, RetryMiddleware owner, HttpContext context)
+    {
+        _inner = inner;
+        _owner = owner;
+        _context = context;
+        Reset();
+    }
+
+    /// <summary>归还到池前解除对请求上下文的引用，缓冲容量保留供下次复用。</summary>
+    internal void Detach()
+    {
+        _inner = Stream.Null;
+        _owner = null;
+        _context = null;
     }
 
     /// <summary>当前是否仍具备"整段重放"的能力。</summary>
@@ -210,7 +273,12 @@ internal sealed class PrefixBufferStream : Stream
         if (_modeDecided) return;
 
         _modeDecided = true;
-        if (!_shouldBuffer()) _passthrough = true;
+        // 状态码此时尚未写出（处于响应体写入阶段），按中间件配置判定是否值得缓冲。
+        // 池化流在归还前不会持有上下文引用；刚被取出时 _owner/_context 必然已设置。
+        if (_owner is null || _context is null || !_owner.IsRetryableStatus(_context.Response.StatusCode))
+        {
+            _passthrough = true;
+        }
     }
 
     /// <summary>切换为直通：把已缓冲的前缀先按顺序写出去，后续写入直接落到真实流。</summary>

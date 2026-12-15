@@ -6,6 +6,8 @@ namespace DotNet.Yarp.Reverse.Proxy.Gateway.Core;
 /// 安全响应头中间件（对应各网关的 SecurityHeaders 能力）。
 /// 为所有响应统一附加 X-Frame-Options / X-Content-Type-Options / Referrer-Policy /
 /// Content-Security-Policy / X-Permitted-Cross-Domain-Policies；后端或上游已设置同名头时不覆盖。
+/// 附加动作放在 Response.OnStarting：此刻下游（含 YARP 转发的上游头）已全部写入，
+/// "不覆盖上游同名头"的检查才真正成立（旧实现写在 _next 之前，实际只靠后续覆盖生效）。
 /// 纯 BCL 实现，不引入任何第三方 NuGet。HSTS 头由框架自带 UseHsts（仅 HTTPS 生效）另行处理。
 /// </summary>
 public class SecurityHeadersMiddleware
@@ -19,19 +21,26 @@ public class SecurityHeadersMiddleware
         _options = options;
     }
 
-    public async Task Invoke(HttpContext context)
+    public Task Invoke(HttpContext context)
     {
         if (_options.Enabled)
         {
-            var headers = context.Response.Headers;
-            SetIfAbsent(headers, "X-Frame-Options", _options.XFrameOptions);
-            SetIfAbsent(headers, "X-Content-Type-Options", _options.XContentTypeOptions);
-            SetIfAbsent(headers, "Referrer-Policy", _options.ReferrerPolicy);
-            SetIfAbsent(headers, "Content-Security-Policy", _options.ContentSecurityPolicy);
-            SetIfAbsent(headers, "X-Permitted-Cross-Domain-Policies", _options.XPermittedCrossDomainPolicies);
+            context.Response.OnStarting(ApplyHeaders, (context, _options));
         }
 
-        await _next(context);
+        return _next(context);
+    }
+
+    private static Task ApplyHeaders(object state)
+    {
+        var (context, options) = ((HttpContext, SecurityHeadersOptions))state;
+        var headers = context.Response.Headers;
+        SetIfAbsent(headers, "X-Frame-Options", options.XFrameOptions);
+        SetIfAbsent(headers, "X-Content-Type-Options", options.XContentTypeOptions);
+        SetIfAbsent(headers, "Referrer-Policy", options.ReferrerPolicy);
+        SetIfAbsent(headers, "Content-Security-Policy", options.ContentSecurityPolicy);
+        SetIfAbsent(headers, "X-Permitted-Cross-Domain-Policies", options.XPermittedCrossDomainPolicies);
+        return Task.CompletedTask;
     }
 
     private static void SetIfAbsent(IHeaderDictionary headers, string name, string value)

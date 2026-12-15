@@ -444,6 +444,9 @@ public class MetricsMiddleware
     private readonly MetricsOptions _options;
     private readonly GatewayMetrics _metrics;
 
+    // 单调时间戳 + 差值换算，避免每请求 new Stopwatch（class 分配）。
+    private static readonly double MsPerTimestampTick = 1000.0 / Stopwatch.Frequency;
+
     public MetricsMiddleware(RequestDelegate next, MetricsOptions options, GatewayMetrics metrics)
     {
         _next = next;
@@ -471,7 +474,7 @@ public class MetricsMiddleware
             }
         }
 
-        var sw = Stopwatch.StartNew();
+        var startTimestamp = Stopwatch.GetTimestamp();
         _metrics.RecordStart();
         try
         {
@@ -489,8 +492,8 @@ public class MetricsMiddleware
         }
         finally
         {
-            sw.Stop();
-            _metrics.RecordEnd(context.Response.StatusCode, context.Request.Path.Value, sw.ElapsedMilliseconds);
+            var elapsedMs = (long)((Stopwatch.GetTimestamp() - startTimestamp) * MsPerTimestampTick);
+            _metrics.RecordEnd(context.Response.StatusCode, context.Request.Path.Value, elapsedMs);
         }
     }
 }

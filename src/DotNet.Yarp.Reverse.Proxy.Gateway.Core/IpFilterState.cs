@@ -45,10 +45,19 @@ public sealed class IpFilterState
     /// </summary>
     public bool IsBlocked(string? ip)
     {
+        if (!IPAddress.TryParse(ip, out var address)) return false;
+        return IsBlocked(address);
+    }
+
+    /// <summary>
+    /// 判断来源 IP 是否被拦截（直接接收 IPAddress，避免每请求 ToString + TryParse 字符串往返）。
+    /// 规则为空或未启用时返回 false（不拦截）。
+    /// </summary>
+    public bool IsBlocked(IPAddress? address)
+    {
         // 一次读取整代快照，后续判断只用这一份，避免热重载期间 allow/deny 跨代混用。
         var rules = Volatile.Read(ref _rules);
-        if (!rules.Enabled || string.IsNullOrEmpty(ip)) return false;
-        if (!IPAddress.TryParse(ip, out var address)) return false;
+        if (!rules.Enabled || address is null) return false;
 
         var denied = IpAddressUtil.MatchesAny(address, rules.Deny);
         var allowed = rules.Allow.Length == 0 || IpAddressUtil.MatchesAny(address, rules.Allow);
@@ -85,9 +94,10 @@ public class IpFilterMiddleware
 
     public async Task Invoke(HttpContext context)
     {
-        if (_state.IsBlocked(context.Connection.RemoteIpAddress?.ToString()))
+        var ip = context.Connection.RemoteIpAddress;
+        if (_state.IsBlocked(ip))
         {
-            GatewayLogger.Warn($"IP 过滤拦截：{context.Connection.RemoteIpAddress} -> {context.Request.Path}");
+            GatewayLogger.Warn($"IP 过滤拦截：{ip} -> {context.Request.Path}");
             context.Response.StatusCode = _state.StatusCode;
             await context.Response.WriteAsync("Forbidden");
             return;

@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using Microsoft.AspNetCore.Http;
 
 namespace DotNet.Yarp.Reverse.Proxy.Gateway.Core;
@@ -40,6 +41,11 @@ public class CorrelationIdMiddleware
     private readonly RequestDelegate _next;
     private readonly CorrelationIdOptions _options;
     private readonly string _headerName;
+
+    // 进程内单调序号 + 随机种子混合：无需每次请求进入 Guid 的系统随机源，
+    // 也不再走 Guid.ToString 的格式化路径；仍然是 32 位十六进制（与旧版 N 格式同形）。
+    private static long _sequence;
+    private static readonly ulong ProcessSeed = (ulong)Random.Shared.NextInt64();
 
     public CorrelationIdMiddleware(RequestDelegate next, CorrelationIdOptions options)
     {
@@ -85,7 +91,33 @@ public class CorrelationIdMiddleware
             var candidate = incoming.ToString();
             if (IsValidId(candidate)) return candidate;
         }
-        return Guid.NewGuid().ToString("N");
+        return NewRequestId();
+    }
+
+    /// <summary>
+    /// 生成 32 位十六进制链路 ID（堆分配只剩最终 string；旧实现每请求一次 Guid 随机源 + 格式化）。
+    /// 序号在进程内单调递增，经 SplitMix64 混合后保证低 64 位不重复，再混入时间戳与随机种子；
+    /// 不用于鉴权，只用于日志串联/排障，因此不追求密码学随机性。
+    /// </summary>
+    private static string NewRequestId()
+    {
+        var sequence = (ulong)Interlocked.Increment(ref _sequence);
+        var timestamp = (ulong)Stopwatch.GetTimestamp();
+        var high = Mix(sequence ^ ProcessSeed);
+        var low = Mix(timestamp + ProcessSeed * 0x9E3779B97F4A7C15UL);
+
+        Span<char> chars = stackalloc char[32];
+        high.TryFormat(chars[..16], out _, "x16");
+        low.TryFormat(chars[16..], out _, "x16");
+        return new string(chars);
+    }
+
+    private static ulong Mix(ulong z)
+    {
+        z += 0x9E3779B97F4A7C15UL;
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9UL;
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EBUL;
+        return z ^ (z >> 31);
     }
 
     /// <summary>

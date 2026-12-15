@@ -88,7 +88,7 @@ CI/CD 与日志体系。本项目用**纯 .NET** 实现一套可托管在 IIS �
 | 会话保持（sticky） | YARP 原生 SessionAffinity，Cookie 保持同一后端 | nginx plus / `ip_hash` |
 | JWT 认证 | 自研纯 BCL 校验 HS256/RS256，Bearer 透传 sub 给后端 | Kong `jwt` / nginx plus |
 | gzip 压缩 | 框架内置 ResponseCompression（HTTP 与 HTTPS 均生效） | `gzip` |
-| 响应缓存 | 内存缓存 GET/HEAD 200 响应（TTL 可配） | `proxy_cache` |
+| 响应缓存 | 内存缓存 GET/HEAD 200 响应（TTL 可配），遵守响应缓存策略与 Range/Cookie 绕过 | `proxy_cache` |
 | 安全响应头 | X-Frame-Options / nosniff / CSP / Referrer-Policy 等 | SecurityHeaders 插件 |
 | 监控指标 | `/metrics`（Prometheus 文本：请求量/耗时/状态码 + 限流/并发/熔断/缓存/重试/WAF 治理指标）+ `/health` 存活探针 | `stub_status` |
 | 管理状态端点 | `/admin`（只读状态页）+ `/admin/status`（JSON 摘要）+ `POST /admin/reload`（localhost 热重载）+ `/admin/snapshots`、`/admin/audit`、`POST /admin/rollback`（配置快照/审计/回滚） | nginx plus API |
@@ -397,7 +397,7 @@ DotNet.Yarp.Reverse.Proxy.Gateway/   # 仓库根（本地工作目录名可能�
 > ```
 > 带 `X-Canary: 1` 的请求进入 canary 集群，其余走默认路由——无需代码，纯配置热加载。
 
-> 修改 `ReverseProxy` 节点后无需重启，YARP 会自动热加载。
+> 修改 `ReverseProxy` 节点后无需重启即可热加载，但和 `Gateway` 段一样必须通过配置校验闸门（非法路由/集群会保留旧配置）。
 
 ### 8.2 入口治理（`Gateway`）
 
@@ -410,19 +410,20 @@ DotNet.Yarp.Reverse.Proxy.Gateway/   # 仓库根（本地工作目录名可能�
 | `RateLimit:PerIp` | `true` | 按客户端 IP 分桶限流（等价 nginx limit_req 按 remote_addr 计 key） |
 | `RateLimit:MaxIpBuckets` | `10000` | IP 桶数量上限，超出回退全局桶 |
 | `RateLimit:BucketIdleMinutes` | `30` | IP 桶空闲回收时间（分钟） |
-| `Cors:AllowedOrigins` | `[]`（放行所有） | 允许的来源；非空则仅放行列表内 |
+| `Cors:AllowedOrigins` | `[]`（放行所有） | 允许的来源；非空则仅放行列表内（不匹配不下发 CORS 头，绝不返回 `null`），响应带 `Vary: Origin` |
 | `Cors:AllowedMethods` | `GET,POST,PUT,DELETE,OPTIONS` | 允许的方法 |
 | `Cors:AllowedHeaders` | `Content-Type,Authorization,X-Api-Key` | 允许的请求头 |
 | `Auth:Required` | `false` | 是否开启 `X-Api-Key` 校验（开启后失败返回 `401`） |
 | `Auth:Keys` | `["demo-key-1"]` | 合法 Key 集合（生产建议从密钥库读取，勿硬编码） |
 | `Auth:Jwt:Enabled` | `false` | 是否启用 JWT Bearer 校验（失败返回 `401`） |
-| `Auth:Jwt:Secret` | `""` | HS256 对称密钥（UTF-8 或 Base64） |
-| `Auth:Jwt:PublicKeyPem` | `""` | RS256 公钥 PEM（或裸 Base64 SPKI） |
+| `Auth:Jwt:Secret` | `""` | HS256 对称密钥（编码由 `SecretEncoding` 决定） |
+| `Auth:Jwt:SecretEncoding` | `auto` | 密钥编码：`auto`（含 `=`/`+`/`/` 时按 Base64，否则 UTF-8）/ `utf8` / `base64`；生产建议显式指定 |
+| `Auth:Jwt:PublicKeyPem` | `""` | RS256 公钥 PEM（或裸 Base64 SPKI）；只解析一次并缓存复用，热重载换钥自动重建 |
 | `Auth:Jwt:Issuer` / `Audience` | `""` | 配置后校验 iss / aud 声明 |
 | `Auth:Jwt:ClockSkewSeconds` | `60` | 时间偏移容差（秒） |
 | `Auth:Jwt:RequireExpiry` | `true` | 强制要求 exp 声明 |
 | `Auth:Jwt:ClaimsHeader` | `X-Jwt-Sub` | 校验通过后透传给后端的 sub 头名 |
-| `Cache:Enabled` | `true` | 是否启用响应缓存（GET/HEAD 200，带 Authorization/Cookie 不缓存） |
+| `Cache:Enabled` | `false` | 是否启用响应缓存（GET/HEAD 200；带 Authorization/Cookie/Range/Upgrade 的请求绕过；响应 `no-store`/`private`/`no-cache`、`Set-Cookie` 或已知超 8MB 不缓存；默认关闭，按站点显式开启） |
 | `Cache:DefaultTtlSeconds` | `30` | 响应缓存默认 TTL（秒），优先取响应 Cache-Control max-age |
 | `Cache:MaxCacheEntries` | `10000` | 缓存条目上限（防膨胀） |
 | `Security:Enabled` | `true` | 是否启用扩展名黑名单拦截 |
@@ -487,6 +488,7 @@ DotNet.Yarp.Reverse.Proxy.Gateway/   # 仓库根（本地工作目录名可能�
 | `Logging:EventLog:MinLevel` | `Warning` | 写入事件日志的最低级别；非 Windows 自动忽略 |
 | `LocationRewrite:Enabled` | `true` | 是否改写重定向 Location |
 | `LocationRewrite:UseRequestHostAsPublic` | `true` | 用请求自身 `scheme://host` 替换后端绝对 Location（等价 `proxy_redirect default`） |
+| `LocationRewrite:RestrictToInternalOrigins` | `true` | 仅改写同主机或内网/回环/单标签主机的绝对 Location，外部域名（如 OAuth 跳转）保持原样；设 `false` 恢复全量替换 |
 | `LocationRewrite:Rules` | `[]` | 显式前缀替换规则（Match → Replace） |
 | `ProxyLogging:Enabled` | `true` | 是否记录代理详情日志。**受 `Config/Core.config` 的 `LogLevel` 控制**：级别高于 `Information`（如 `Warn`）时自动零成本跳过（不拼串、不写盘） |
 | `ProxyLogging:MaxBodyBytes` | `65536` | 请求/响应体读取上限（字节），超出截断 |
@@ -522,7 +524,7 @@ DotNet.Yarp.Reverse.Proxy.Gateway/   # 仓库根（本地工作目录名可能�
 | `Compression:EnableForHttps` | `true` | HTTPS 下是否也压缩（框架默认 `false`，这里默认 `true` 保持行为一致） |
 | `Logging:File:Enabled` | `true` | 是否把日志落盘到 `Config/Core.config` 的 `LogPath`（默认 `Log/`）。关掉后只剩控制台 provider——服务模式等于不留日志 |
 
-**运行期鲁棒性**：默认信任本机 `127.0.0.1` / `::1` 的 `X-Forwarded-*`，使 IIS ANCM 后的 IP 黑白名单与 per-IP 限流能还原真实客户端；未处理异常统一记录并返回 JSON 500（响应已开始时不改写）；ResponseCache 对已知超过 8MB 的响应不做全量缓冲，缓存元数据与响应体存于同一条目并在满额时回收过期项；**Retry 只对可重试状态码缓冲 ≤64KB 前缀**（200 响应零拷贝直通），SSE / 大文件 / 分块推送保持流式。
+**运行期鲁棒性**：默认信任本机 `127.0.0.1` / `::1` 的 `X-Forwarded-*`，使 IIS ANCM 后的 IP 黑白名单与 per-IP 限流能还原真实客户端；未处理异常统一记录并返回 JSON 500（响应已开始时不改写）；ResponseCache 严格遵守响应缓存策略（`no-store`/`private`/`no-cache`、`Set-Cookie` 与 `max-age=0` 不缓存），对已知超过 8MB 的响应连前缀都不捕获，超限后立即停止捕获并释放缓冲；缓存元数据与响应体存于同一条目并在满额时回收过期项；**Retry 只对可重试状态码缓冲 ≤64KB 前缀**（200 响应零拷贝直通），SSE / 大文件 / 分块推送保持流式。
 
 **日志体系（两套配置，一处级别）**：网关自有日志（中间件 / 访问日志 / 代理日志）与框架日志（YARP / Kestrel）走**同一条** `ILoggerFactory` 管道——启动时 `XTrace.Log` 被换成适配器（`GatewayLogging`），所以两边的 provider、格式、异常堆栈完全一致。差别只在**级别来源**：
 
@@ -568,9 +570,9 @@ DotNet.Yarp.Reverse.Proxy.Gateway/   # 仓库根（本地工作目录名可能�
 | 原地映射 | `ConfigHelper.MapTo` 把新配置原地写入已注入的 Options 单例（含嵌套对象与数组），持有引用的中间件零改动即见新值 |
 | 原子发布 | 有派生状态的组件（限流/IP 过滤/并发/熔断）改为接收**不可变配置快照**，一次 `Volatile.Write` 发布；请求线程一次 `Volatile.Read` 取同一代，杜绝"新开关 + 旧规则"跨代组合 |
 | 派生状态重建 | 限流令牌桶、IP 黑白名单 CIDR 规则集经 `Changed` 回调调 `ApplyOptions` 重建；并发上限只换配置引用、**不清零在途计数**（避免重载瞬间放宽配额）；熔断注册表同步新配置但保留当前状态 |
-| 校验闸门 | 应用前先跑与 `--test-config` 相同的 `ConfigValidator`（含 YARP cluster/transforms 校验）；校验前后比对配置内容 SHA-256，文件在校验期间变化则放弃本次；同一指纹只应用一次，避免 watcher 与轮询重复清空令牌桶。非法配置被拦截、保留旧配置、记录 `lastError`，服务不中断 |
+| 校验闸门 | 先跑与 `--test-config` 相同的 `ConfigValidator`（含 YARP cluster/transforms 校验），**通过后**才把新内容装入配置内存树并应用；单次读取配置文本，校验、`onApplied` 与快照归档都使用同一份内容，加载后再以 SHA-256 复核磁盘未被并发改写；同一指纹只应用一次，避免 watcher 与轮询重复清空令牌桶。非法配置被拦截、保留旧配置、记录 `lastError`，服务不中断 |
 
-- **路由/集群**（`ReverseProxy`）仍由 YARP 的 `IConfiguration` reloadOnChange 热加载，行为不变。
+- **路由/集群**（`ReverseProxy`）不走 `builder.Configuration` 的 reloadOnChange，而是由同一校验闸门保护：闸门通过后才原子替换 YARP 的配置源并触发路由重载，非法路由/集群不会绕过校验直接生效。
 - **手动兜底**：`POST /admin/reload`（需 `Admin:ReloadEnabled=true`，仅真实回环来源）强制从磁盘重载，走同一套校验闸门；文件监听失效时可用。localhost 判定取 `UseForwardedHeaders` 之前保存的原始连接 IP，伪造 `X-Forwarded-For` 无法绕过。
 - **可观测**：`GET /admin/status` 的 `hotReload` 节点返回 `reloadCount` / `lastReloadAt` / `lastAttemptAt` / `lastError`。
 - **注意**：用"原子替换"方式写文件（如 `sed -i`、部分工具的"先删后写"）会破坏 watcher 句柄，此时依赖 ~40s 定时轮询兜底；用编辑器常规保存（原地写入）可 ≤1s 生效。
@@ -681,7 +683,8 @@ dotnet DotNet.Yarp.Reverse.Proxy.Gateway.Web.dll --diff-config converted.json --
 ```
 
 - 挂在压缩外层，`$body_bytes_sent` 统计的是发给客户端的实际字节；升级请求（WebSocket/gRPC）记为 0。
-- 按 `MaxFileBytes` 大小轮转，保留 `RetainedFiles` 份；路径默认发布目录下 `logs/access.log`。
+- `remote_addr` 取 `Connection.RemoteIpAddress`（由 `UseForwardedHeaders` 按受信任代理还原），不直接读取原始 `X-Forwarded-For`，防止伪造。
+- 按 `MaxFileBytes` 大小轮转，保留 `RetainedFiles` 份；路径默认发布目录下 `logs/access.log`；写入器按 64KB 批量刷盘（锁内不逐行 I/O）。
 - 与 `ProxyLogging`（详情/请求体日志）互补：前者给通用日志分析，后者给排障详情，可同时开启。
 - 变更开关/格式/忽略码可随 8.3 热重载即时生效；**修改 `Path` 需重启**以重建写入器。
 

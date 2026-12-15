@@ -1,4 +1,5 @@
 using Microsoft.AspNetCore.Http;
+using Microsoft.Net.Http.Headers;
 
 namespace DotNet.Yarp.Reverse.Proxy.Gateway.Core;
 
@@ -19,23 +20,40 @@ public class CorsMiddleware
 
     public async Task Invoke(HttpContext context)
     {
+        var allowedOrigins = _options.AllowedOrigins ?? Array.Empty<string>();
         var requestOrigin = context.Request.Headers.Origin.ToString();
-        var allowOrigin = "*";
+        string? allowOrigin = null;
 
-        if (_options.AllowedOrigins.Length > 0)
+        if (allowedOrigins.Length == 0)
         {
-            allowOrigin = _options.AllowedOrigins.Contains(requestOrigin, StringComparer.OrdinalIgnoreCase)
-                ? requestOrigin
-                : "null";
+            // 空列表 = 放行任意来源；响应与请求 Origin 无关，无需 Vary: Origin。
+            allowOrigin = "*";
+        }
+        else
+        {
+            // 响应内容取决于 Origin（含被拒绝与无 Origin 的响应），必须声明 Vary: Origin，
+            // 否则共享缓存可能把给 A 源的响应（带/不带 ACAO）复用给 B 源。
+            EnsureVaryOrigin(context.Response);
+
+            if (!string.IsNullOrEmpty(requestOrigin)
+                && allowedOrigins.Contains(requestOrigin, StringComparer.OrdinalIgnoreCase))
+            {
+                allowOrigin = requestOrigin;
+            }
         }
 
-        context.Response.Headers.AccessControlAllowOrigin = allowOrigin;
-        context.Response.Headers.AccessControlAllowMethods =
-            string.Join(",", _options.AllowedMethods);
-        context.Response.Headers.AccessControlAllowHeaders =
-            string.Join(",", _options.AllowedHeaders);
+        // 只有真正允许的来源才下发 CORS 头；不匹配时绝不能写 Access-Control-Allow-Origin: null
+        // （字面量 null 是浏览器认可的合法源，会放行 file:// 与沙箱 iframe）。
+        if (allowOrigin is not null)
+        {
+            context.Response.Headers.AccessControlAllowOrigin = allowOrigin;
+            context.Response.Headers.AccessControlAllowMethods =
+                string.Join(",", _options.AllowedMethods ?? Array.Empty<string>());
+            context.Response.Headers.AccessControlAllowHeaders =
+                string.Join(",", _options.AllowedHeaders ?? Array.Empty<string>());
+        }
 
-        // 预检请求直接返回 204，不再向后传递
+        // 预检请求直接返回 204，不再向后传递（未获允许时无 ACAO，浏览器仍会拒绝）。
         if (HttpMethods.IsOptions(context.Request.Method))
         {
             context.Response.StatusCode = StatusCodes.Status204NoContent;
@@ -43,5 +61,39 @@ public class CorsMiddleware
         }
 
         await _next(context);
+    }
+
+    /// <summary>
+    /// 立即写入 Vary: Origin，并在响应头真正发出前再兜底一次：
+    /// 下游（YARP 复制上游响应头等）可能覆盖 Vary，OnStarting 能保证最终头仍包含 Origin。
+    /// </summary>
+    private static void EnsureVaryOrigin(HttpResponse response)
+    {
+        AddVaryOrigin(response.Headers);
+        response.OnStarting(static state =>
+        {
+            AddVaryOrigin(((HttpResponse)state).Headers);
+            return Task.CompletedTask;
+        }, response);
+    }
+
+    private static void AddVaryOrigin(IHeaderDictionary headers)
+    {
+        if (!headers.TryGetValue(HeaderNames.Vary, out var vary) || string.IsNullOrWhiteSpace(vary))
+        {
+            headers[HeaderNames.Vary] = "Origin";
+            return;
+        }
+
+        foreach (var part in vary.ToString().Split(','))
+        {
+            var token = part.Trim();
+            if (token == "*" || token.Equals("Origin", StringComparison.OrdinalIgnoreCase))
+            {
+                return;
+            }
+        }
+
+        headers[HeaderNames.Vary] = vary + ", Origin";
     }
 }

@@ -198,8 +198,14 @@ public class JwtOptions
     /// <summary>是否启用 JWT 校验。启用后请求必须携带合法的 `Authorization: Bearer &lt;token&gt;`。</summary>
     public bool Enabled { get; set; }
 
-    /// <summary>HS256 对称密钥（UTF-8 或 Base64）。启用 HS256 时必填。</summary>
+    /// <summary>HS256 对称密钥。编码由 <see cref="SecretEncoding"/> 决定。</summary>
     public string Secret { get; set; } = string.Empty;
+
+    /// <summary>
+    /// HS256 密钥编码：auto（默认，含 '='/'+'/'/' 时按 Base64，否则按 UTF-8）/ utf8 / base64。
+    /// 建议生产显式配置，避免纯字母数字密钥被误判为 Base64。
+    /// </summary>
+    public string SecretEncoding { get; set; } = "auto";
 
     /// <summary>RS256 公钥 PEM（含 -----BEGIN PUBLIC KEY----- 头尾，或裸 Base64 SubjectPublicKeyInfo）。</summary>
     public string PublicKeyPem { get; set; } = string.Empty;
@@ -218,12 +224,15 @@ public class JwtOptions
 
     /// <summary>校验通过后透传给后端的用户标识头（默认取 sub 声明，头名 X-Jwt-Sub）。</summary>
     public string ClaimsHeader { get; set; } = "X-Jwt-Sub";
+
+    /// <summary>密钥解析缓存（按配置值惰性建立；热重载改值后自动重建）。</summary>
+    internal readonly JwtKeyCache KeyCache = new();
 }
 
 public class CacheOptions
 {
-    /// <summary>是否启用响应缓存（对应 nginx proxy_cache）。</summary>
-    public bool Enabled { get; set; } = true;
+    /// <summary>是否启用响应缓存（对应 nginx proxy_cache；默认关闭，按站点显式开启）。</summary>
+    public bool Enabled { get; set; } = false;
 
     /// <summary>响应缓存默认 TTL（秒）。</summary>
     public int DefaultTtlSeconds { get; set; } = 30;
@@ -270,6 +279,12 @@ public class LocationRewriteOptions
     /// （等价 nginx `proxy_redirect default`）。相对路径 Location 不会受影响。
     /// </summary>
     public bool UseRequestHostAsPublic { get; set; } = true;
+
+    /// <summary>
+    /// 仅改写同主机或内网/回环/单标签主机的绝对 Location，外部域名（如 OAuth 跳转）保持原样。
+    /// 默认 true；设为 false 恢复"所有绝对 Location 都替换为请求主机"的旧行为。
+    /// </summary>
+    public bool RestrictToInternalOrigins { get; set; } = true;
 
     /// <summary>显式前缀替换规则（Match -> Replace），首个匹配生效。UseRequestHostAsPublic 为 false 或需固定映射时使用。</summary>
     public LocationRewriteRule[] Rules { get; set; } = Array.Empty<LocationRewriteRule>();

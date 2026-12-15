@@ -10,8 +10,9 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <!-- 仅引用被测类库；NewLife.Core 通过项目引用间接带入，不新增包。 -->
+    <!-- 引用被测类库；NewLife.Core / YARP 通过项目引用间接带入，不新增包。 -->
     <ProjectReference Include="../../src/DotNet.Yarp.Reverse.Proxy.Gateway.Core/DotNet.Yarp.Reverse.Proxy.Gateway.Core.csproj" />
+    <ProjectReference Include="../../src/DotNet.Yarp.Reverse.Proxy.Gateway.Hosting/DotNet.Yarp.Reverse.Proxy.Gateway.Hosting.csproj" />
   </ItemGroup>
 
   <ItemGroup>

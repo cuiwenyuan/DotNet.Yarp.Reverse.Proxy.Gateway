@@ -80,7 +80,13 @@ public sealed class WafState
 
         if (!_strikes.TryGetValue(ip, out var bucket))
         {
-            if (_strikes.Count >= MaxBlockBuckets) return escalate; // 打满则只靠全局升级兜底
+            if (_strikes.Count >= MaxBlockBuckets)
+            {
+                // 先回收过期桶（修复前打满 10000 后永不回收，新 IP 自动封禁静默失效直到热重载）。
+                EvictExpired(now, windowMs);
+                if (_strikes.Count >= MaxBlockBuckets) EvictOldest(ip, now);
+            }
+            if (_strikes.Count >= MaxBlockBuckets) return escalate; // 仍满则只靠全局升级兜底
             bucket = _strikes.GetOrAdd(ip, _ => new StrikeBucket { WindowStartMs = now });
         }
 
@@ -112,6 +118,39 @@ public sealed class WafState
         if (ip is null) return false;
         if (!_strikes.TryGetValue(ip, out var bucket)) return false;
         return Volatile.Read(ref bucket.BlockedUntilMs) > Environment.TickCount64;
+    }
+
+    private void EvictExpired(long now, long windowMs)
+    {
+        foreach (var kv in _strikes)
+        {
+            var bucket = kv.Value;
+            bool expired;
+            lock (bucket)
+            {
+                expired = bucket.BlockedUntilMs <= now && now - bucket.WindowStartMs > windowMs;
+            }
+            if (expired) _strikes.TryRemove(kv.Key, out _);
+        }
+    }
+
+    private void EvictOldest(IPAddress except, long now)
+    {
+        IPAddress? oldestKey = null;
+        long oldestStart = long.MaxValue;
+        foreach (var kv in _strikes)
+        {
+            if (kv.Key.Equals(except)) continue;
+            var bucket = kv.Value;
+            long start;
+            lock (bucket) { start = bucket.WindowStartMs; }
+            if (start < oldestStart)
+            {
+                oldestStart = start;
+                oldestKey = kv.Key;
+            }
+        }
+        if (oldestKey is not null) _strikes.TryRemove(oldestKey, out _);
     }
 
     private bool TrackGlobal(long now, WafOptions options)
@@ -160,6 +199,8 @@ public sealed class WafState
 /// </summary>
 public class WafMiddleware
 {
+    private static readonly char[] WildcardChars = { '*', '?' };
+
     private readonly RequestDelegate _next;
     private readonly WafOptions _options;
     private readonly WafState _state;
@@ -196,7 +237,7 @@ public class WafMiddleware
         var ua = context.Request.Headers.UserAgent.ToString();
 
         // 豁免判断（路径 / UA 通配符），放在检测前，零检测成本
-        if (IsExempt(path, options.ExemptPaths) || IsExempt(ua, options.ExemptUserAgents))
+        if (IsExemptPath(path, options.ExemptPaths) || IsExempt(ua, options.ExemptUserAgents))
         {
             await _next(context);
             return;
@@ -249,7 +290,34 @@ public class WafMiddleware
     private static int NormalizeStatus(int code)
         => code >= 400 && code <= 599 ? code : StatusCodes.Status403Forbidden;
 
-    /// <summary>通配符匹配：支持 * 与 ?，大小写不敏感；空规则不放行（避免配置失误全拦截）。</summary>
+    /// <summary>
+    /// 路径豁免：通配符匹配；不含通配符的规则同时按路径前缀生效，
+    /// 因此默认 "/admin" 会同时豁免 /admin、/admin/status、/admin/sub/x。
+    /// 空规则不放行（避免配置失误全拦截）。
+    /// </summary>
+    private static bool IsExemptPath(string value, string[]? patterns)
+    {
+        if (patterns is null || patterns.Length == 0) return false;
+        foreach (var raw in patterns)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) continue;
+            var pattern = raw.Trim();
+            if (pattern.Length == 0) continue;
+            if (WildcardMatch(value, pattern)) return true;
+
+            if (pattern.IndexOfAny(WildcardChars) < 0)
+            {
+                var len = pattern.Length;
+                while (len > 1 && pattern[len - 1] == '/') len--;
+                if (value.Length >= len
+                    && string.Compare(value, 0, pattern, 0, len, StringComparison.OrdinalIgnoreCase) == 0
+                    && (value.Length == len || value[len] == '/'))
+                    return true;
+            }
+        }
+        return false;
+    }
+
     private static bool IsExempt(string value, string[]? patterns)
     {
         if (patterns is null || patterns.Length == 0) return false;
@@ -263,30 +331,45 @@ public class WafMiddleware
         return false;
     }
 
+    /// <summary>
+    /// 通配符匹配：支持 * 与 ?，大小写不敏感。经典回溯算法，零分配、无正则开销；
+    /// 修复前每个请求每命中一条豁免规则都要依次构造字符串、拼正则并解析，WAF 开启即明显放大开销。
+    /// </summary>
     private static bool WildcardMatch(string text, string pattern)
     {
-        if (string.Equals(text, pattern, StringComparison.OrdinalIgnoreCase)) return true;
-        // 简单通配：把 * / ? 转成正则，输入来自配置（可信），仍转义其余元字符
-        var regex = new string(pattern.SelectMany(c => c switch
+        int ti = 0, pi = 0, star = -1, mark = 0;
+        while (ti < text.Length)
         {
-            '*' => ".*".ToCharArray(),
-            '?' => ".".ToCharArray(),
-            _ => System.Text.RegularExpressions.Regex.Escape(c.ToString()).ToCharArray()
-        }).ToArray());
-        try
-        {
-            return System.Text.RegularExpressions.Regex.IsMatch(
-                text, "^" + regex + "$",
-                System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.CultureInvariant,
-                TimeSpan.FromMilliseconds(50));
+            if (pi < pattern.Length && (pattern[pi] == '?'
+                || char.ToUpperInvariant(pattern[pi]) == char.ToUpperInvariant(text[ti])))
+            {
+                ti++;
+                pi++;
+            }
+            else if (pi < pattern.Length && pattern[pi] == '*')
+            {
+                star = pi++;
+                mark = ti;
+            }
+            else if (star >= 0)
+            {
+                pi = star + 1;
+                ti = ++mark;
+            }
+            else
+            {
+                return false;
+            }
         }
-        catch (System.Text.RegularExpressions.RegexMatchTimeoutException) { return false; }
+        while (pi < pattern.Length && pattern[pi] == '*') pi++;
+        return pi == pattern.Length;
     }
 
     private static bool IsTextContentType(string? contentType)
     {
         if (string.IsNullOrEmpty(contentType)) return false;
-        var mediaType = contentType.Split(';')[0].Trim();
+        var semicolon = contentType.IndexOf(';');
+        var mediaType = (semicolon >= 0 ? contentType.Substring(0, semicolon) : contentType).Trim();
         return mediaType.StartsWith("text/", StringComparison.OrdinalIgnoreCase)
             || mediaType.Equals("application/json", StringComparison.OrdinalIgnoreCase)
             || mediaType.Equals("application/x-www-form-urlencoded", StringComparison.OrdinalIgnoreCase)

@@ -26,4 +26,9 @@
     <FrameworkReference Include="Microsoft.AspNetCore.App" />
   </ItemGroup>
 
+  <ItemGroup>
+    <!-- 测试程序直接覆盖内部的热重载闸门组件（GatedReverseProxyConfiguration），不扩大公开 API -->
+    <InternalsVisibleTo Include="DotNet.Yarp.Reverse.Proxy.Gateway.Tests" />
+  </ItemGroup>
+
 </Project>

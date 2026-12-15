@@ -1,4 +1,5 @@
 using System.Security.Cryptography;
+using System.Text;
 using Microsoft.Extensions.Configuration;
 using NewLife.Configuration;
 using NewLife.Log;
@@ -33,6 +34,7 @@ public sealed class GatewayHotReload : IDisposable
     private readonly CircuitBreakerRegistry _circuitRegistry;
     private readonly WafState? _wafState;
     private readonly Func<string, (bool ok, string? error)> _validate;
+    private readonly Action<string>? _onApplied;
     private readonly string _configPath;
     private readonly ConfigSnapshotStore _snapshots;
     private readonly object _sentinel;                    // 仅用于触发 watcher，值不用
@@ -82,7 +84,8 @@ public sealed class GatewayHotReload : IDisposable
         CircuitBreakerRegistry circuitRegistry,
         Func<string, (bool ok, string? error)> validate,
         ConfigSnapshotStore? snapshots = null,
-        WafState? wafState = null)
+        WafState? wafState = null,
+        Action<string>? onApplied = null)
     {
         _configPath = configPath;
         _shared = shared;
@@ -92,6 +95,7 @@ public sealed class GatewayHotReload : IDisposable
         _circuitRegistry = circuitRegistry;
         _wafState = wafState;
         _validate = validate;
+        _onApplied = onApplied;
         _snapshots = snapshots ?? new ConfigSnapshotStore(configPath);
 
         // 启动时的配置已通过预检，作为基线快照留档（回滚锚点）。
@@ -148,12 +152,11 @@ public sealed class GatewayHotReload : IDisposable
             return false;
         }
 
-        string? candidatePath = null;
+        string? temp = null;
         try
         {
-            // 1) 先写候选文件，用与 --test-config / 热重载完全相同的闸门校验。
-            candidatePath = _snapshots.WriteCandidate(content);
-            var (ok, validateError) = _validate(candidatePath);
+            // 1) 直接校验快照文本（与热重载同一闸门），无需落候选文件。
+            var (ok, validateError) = _validate(content);
             if (!ok)
             {
                 error = "回滚候选未通过校验闸门：" + (validateError ?? "配置校验失败");
@@ -162,10 +165,10 @@ public sealed class GatewayHotReload : IDisposable
             }
 
             // 2) 写回原路径：同目录临时文件 + 原子替换，避免半截文件被 watcher 读到。
-            var temp = _configPath + ".rollback-" + Guid.NewGuid().ToString("N") + ".tmp";
+            temp = _configPath + ".rollback-" + Guid.NewGuid().ToString("N") + ".tmp";
             try
             {
-                File.WriteAllText(temp, content, new System.Text.UTF8Encoding(false));
+                File.WriteAllText(temp, content, new UTF8Encoding(false));
                 File.Move(temp, _configPath, overwrite: true);
             }
             finally
@@ -190,10 +193,6 @@ public sealed class GatewayHotReload : IDisposable
             GatewayLogger.Error("配置回滚失败", ex);
             return false;
         }
-        finally
-        {
-            if (candidatePath is not null) _snapshots.DeleteCandidate(candidatePath);
-        }
     }
 
     private bool ReloadCore(bool fromFileWatch) => ReloadCore(fromFileWatch, out _);
@@ -210,13 +209,15 @@ public sealed class GatewayHotReload : IDisposable
         try
         {
             var attemptedAt = DateTime.UtcNow;
-            var before = Fingerprint();
 
-            // 两种路径都强制重读，保证 provider 内存树与校验器读到的磁盘快照同源。
-            _provider.LoadAll();
+            // 单次读取：后续校验、指纹复核、onApplied 与快照归档都使用这同一份内容，
+            // 不再分别读盘，消除"校验 A、应用 B"的窗口。
+            var newContent = File.ReadAllText(_configPath);
+            var before = HashText(newContent);
 
-            // 1) 校验闸门：复用 --test-config 同款校验，失败则保留旧配置。
-            var (ok, validateError) = _validate(_configPath);
+            // 1) 校验闸门必须先于 LoadAll：旧实现先 LoadAll 再校验，失败时 provider 内存树
+            //    已经被未通过闸门的内容污染；现在校验失败完全不触碰内存树，旧配置保持原样。
+            var (ok, validateError) = _validate(newContent);
             if (!ok)
             {
                 var message = validateError ?? "配置校验失败";
@@ -249,6 +250,18 @@ public sealed class GatewayHotReload : IDisposable
                 return true;
             }
 
+            // 4) 校验通过后才把新内容装入 provider 内存树，再复核一次文件未被并发改写。
+            _provider.LoadAll();
+            var afterLoad = Fingerprint();
+            if (afterLoad != after)
+            {
+                error = "Config file changed during loading, skipped";
+                Volatile.Write(ref _status, new ReloadStatus(
+                    previous.LastReloadAtUtc, attemptedAt, error, previous.AppliedVersion));
+                GatewayLogger.Warn($"配置热重载跳过：{error}");
+                return false;
+            }
+
             lock (_gate)
             {
                 var section = _provider.GetSection("Gateway");
@@ -265,6 +278,11 @@ public sealed class GatewayHotReload : IDisposable
                 // _shared 仍原地映射，兼容尚未改造为快照读取的中间件（CORS/安全头等）。
                 var fresh = new GatewayOptions();
                 section.MapTo(fresh, _provider);
+
+                // 同一校验闸门也保护 ReverseProxy 路由/集群等其它配置订阅者（宿主注入的回调）。
+                // 在发布治理状态之前应用：回调失败时不会留下半套新治理配置。
+                _onApplied?.Invoke(newContent);
+
                 section.MapTo(_shared, _provider);
 
                 _rateLimitState.ApplyOptions(fresh.RateLimit);
@@ -277,7 +295,7 @@ public sealed class GatewayHotReload : IDisposable
                 // store 内部保存的"当前生效内容"作为被归档的上一版。
                 try
                 {
-                    _snapshots.RecordChange(File.ReadAllText(_configPath),
+                    _snapshots.RecordChange(newContent,
                         fromFileWatch ? "file-watch" : "manual", "system");
                 }
                 catch (Exception snapEx)
@@ -326,6 +344,13 @@ public sealed class GatewayHotReload : IDisposable
         {
             return "unknown";
         }
+    }
+
+    /// <summary>对已读入内存的配置文本计算相同口径的指纹，避免校验与应用读到的版本不一致。</summary>
+    private static string HashText(string content)
+    {
+        using var sha = SHA256.Create();
+        return Convert.ToHexString(sha.ComputeHash(Encoding.UTF8.GetBytes(content)));
     }
 
     public void Dispose()

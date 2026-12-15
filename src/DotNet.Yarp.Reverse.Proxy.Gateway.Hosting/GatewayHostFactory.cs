@@ -70,8 +70,13 @@ public static class GatewayHostFactory
             }
         }
 
+        // (1) YARP 反向代理核心：从 appsettings.json 的 "ReverseProxy" 节点加载路由与集群。
+        //     不直接订阅 builder.Configuration（它会按 reloadOnChange 绕过校验闸门热更新）；
+        //     改用受闸门保护的副本，只有 GatewayHotReload 校验通过后才由宿主回调替换。
+        var gatedProxyConfig = new GatedReverseProxyConfiguration(builder.Configuration);
+
         builder.Services.AddReverseProxy()
-            .LoadFromConfig(builder.Configuration.GetSection("ReverseProxy"))
+            .LoadFromConfig(gatedProxyConfig.Section)
             .ConfigureHttpClient((context, handler) =>
             {
                 // 上游连接超时（等价 nginx proxy_connect_timeout）；活动超时见集群配置 HttpRequest.ActivityTimeout。
@@ -95,11 +100,12 @@ public static class GatewayHostFactory
         // 必须与 YARP / IConfiguration 使用同一个 ContentRoot，
         // 否则 "--contentRoot" 启动时治理热重载仍监听发布目录里的另一份配置。
         var hotReloadConfigPath = Path.Combine(builder.Environment.ContentRootPath, "appsettings.json");
-        builder.Services.AddGatewayHotReload(hotReloadConfigPath, path =>
+        builder.Services.AddGatewayHotReload(hotReloadConfigPath, content =>
         {
-            var ok = ConfigValidator.Validate(path, out var error);
+            // 校验传入的同一份文本（而不是再读一次磁盘），校验通过后也把这份文本交给 YARP。
+            var ok = ConfigValidator.Validate(hotReloadConfigPath, validateTls: false, out var error, out _, content);
             return (ok, error);
-        });
+        }, content => gatedProxyConfig.ApplyJson(content));
 
         var app = builder.Build();
 

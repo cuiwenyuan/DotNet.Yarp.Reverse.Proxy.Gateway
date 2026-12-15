@@ -24,13 +24,28 @@ public static class GatewayLogger
 
     public static void Info(string message) => XTrace.WriteLine(Tag() + message);
 
-    public static void Warn(string message) => XTrace.WriteLine(Tag() + "WARN " + message);
+    public static void Warn(string message) => WriteWithLevel(LogLevel.Warn, Tag() + "WARN " + message);
 
     public static void Error(string message, Exception? ex = null)
     {
-        if (ex is null)
-            XTrace.WriteLine(Tag() + "ERROR " + message);
-        else
-            XTrace.WriteException(ex);
+        // 旧实现带异常时走 WriteException(ex)，把 message 与 [req=] 标签整段丢掉；
+        // 现在用选择符 "{0}" 包住整段文本，保留 message、链路标签与完整异常（含堆栈/内部异常），
+        // 同时明确落在 Error 级别，而不是被 WriteLine 当成 Info。
+        var text = ex is null
+            ? Tag() + "ERROR " + message
+            : Tag() + "ERROR " + message + Environment.NewLine + ex;
+        WriteWithLevel(LogLevel.Error, text);
+    }
+
+    private static void WriteWithLevel(LogLevel level, string text)
+    {
+        var log = XTrace.Log;
+        if (log is null)
+        {
+            // 尚未初始化日志系统时退回静态入口（其内部会触发 InitLog）。
+            XTrace.WriteLine(text);
+            return;
+        }
+        log.Write(level, "{0}", text);
     }
 }

@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.IO.Compression;
 using System.Net;
 using System.Security.Cryptography;
@@ -6,11 +7,13 @@ using System.Text;
 using System.Text.Json;
 using DotNet.Yarp.Reverse.Proxy.Gateway.Core;
 using DotNet.Yarp.Reverse.Proxy.Gateway.Core.Logging;
+using DotNet.Yarp.Reverse.Proxy.Gateway.Hosting;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Http.Features;
 using Microsoft.AspNetCore.Server.Kestrel.Core;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Primitives;
 using MsLogLevel = Microsoft.Extensions.Logging.LogLevel;
 
 namespace DotNet.Yarp.Reverse.Proxy.Gateway.Tests;
@@ -77,6 +80,30 @@ internal static class Program
         await Run("配置快照：基线/归档上一版/SHA 防篡改/容量上限/审计落盘", TestConfigSnapshotStore);
         await Run("WAF 特征库：注入/扫描器/蜜罐/协议异常命中与误报边界", TestWafDetector);
         await Run("WAF 中间件：观察/拦截/豁免/自动封禁与请求体复位", TestWafMiddleware);
+        await Run("缓存：响应边写边到达客户端，流式响应仍可写入缓存", TestCacheStreamsThrough);
+        await Run("缓存：事件流不捕获也不缓存", TestCacheSkipsEventStream);
+        await Run("缓存：Host/Accept-Encoding 隔离且恢复 Content-Encoding/Vary", TestCacheKeyIsolation);
+        await Run("缓存：含非 Accept-Encoding 的 Vary 响应不缓存", TestCacheSkipsUnsupportedVary);
+        await Run("缓存：遵守 no-store/private/no-cache/Set-Cookie/Range/超限策略", TestCacheResponsePolicies);
+        await Run("压缩：无长度响应在 StartAsync 时不足阈值不压缩且字节有序", TestCompressionChunkedStartSkipsSmall);
+        await Run("重试：上游写半截后断连不输出截断响应并清脏头", TestRetryDropsPartialPrefixOnError);
+        await Run("Location 改写：OnStarting 生效且外部跳转保持原样", TestLocationRewriteOnStarting);
+        await Run("CORS：不匹配来源不下发 null，Origin 允许/Vary 合并与预检", TestCorsOriginsAndVary);
+        await Run("JWT：HS256 密钥语义确定、缓存随配置失效且中间件鉴权", TestJwtHs256CacheAndAuth);
+        await Run("JWT：RS256 公钥只解析一次、并发校验安全、换钥即时生效", TestJwtRs256PoolAndRotation);
+        await Run("访问日志：remote_addr 不信原始 XFF，写入器轮转与刷盘正常", TestNginxAccessLogTrustAndRotation);
+        await Run("WAF 豁免：/admin 前缀生效、通配符零正则匹配且不误放行", TestWafExemptPrefixAndWildcard);
+        await Run("WAF 状态：封禁桶打满后过期项会被回收，新 IP 仍可自动封禁", TestWafStrikeBucketEviction);
+        await Run("扩展名拦截：路径段匹配覆盖 /x.aspx/ 绕过且配置替换即时生效", TestAspxBlockerSegmentsAndConfigChange);
+        await Run("IP 过滤：中间件直接按 IPAddress 判定，无字符串往返", TestIpFilterMiddlewareUsesAddressDirectly);
+        await Run("日志：Error 保留 message、链路标签与异常且落在 Error 级别", TestGatewayLoggerErrorKeepsContextAndException);
+        await Run("安全头：OnStarting 阶段附加且不覆盖上游同名头", TestSecurityHeadersOnStarting);
+        await Run("重试：缓冲流池化复用且跨请求无状态残留", TestRetryPoolReuseIsolation);
+        await Run("指标：单调时间戳统计耗时并维持并发计数", TestMetricsMiddlewareTiming);
+        await Run("链路 ID：进程内生成 32 位十六进制且不复用、入站校验与清理", TestCorrelationIdGeneration);
+        await Run("熔断器：Closed 快路径不放宽阈值计数与打开语义", TestCircuitBreakerFastPath);
+        await Run("热重载闸门：ReverseProxy 配置副本可热替换并移除旧路由", TestGatedReverseProxyConfiguration);
+        await Run("热重载闸门：校验与应用同一份文本，非法配置不更新 ReverseProxy", TestHotReloadGatesReverseProxy);
 
         Console.WriteLine();
         Console.WriteLine($"Tests: {_passed + _failed}, Passed: {_passed}, Failed: {_failed}");
@@ -1251,7 +1278,8 @@ internal static class Program
     private static async Task TestCompressionSkipsWithoutGzip()
     {
         var payload = new byte[4096];
-        foreach (var acceptEncoding in new[] { "", "identity", "br", "gzip;q=0", "deflate, gzip;q=0" })
+        foreach (var acceptEncoding in new[] { "", "identity", "br", "gzip;q=0", "deflate, gzip;q=0",
+                     "gzip;q=0, *", "*, gzip;q=0", "gzip;q=0.0, *;q=1" })
         {
             var (context, body) = await RunCompressionAsync(new CompressionOptions(), c =>
             {
@@ -1751,7 +1779,1138 @@ internal static class Program
         return Task.CompletedTask;
     }
 
+    // ------------------------------------------------------------------ 本轮修复回归（缓存/压缩/重试/Location）
+
+    private static async Task TestCacheStreamsThrough()
+    {
+        var options = new CacheOptions
+        {
+            Enabled = true,
+            DefaultTtlSeconds = 30,
+            MaxCacheEntries = 100,
+            CacheableStatusCodes = new[] { StatusCodes.Status200OK }
+        };
+        var (metrics, _, _) = NewMetrics();
+        var cache = new SimpleMemoryCache();
+        var calls = 0;
+        var liveAfterFlush = -1;
+        var sink = new MemoryStream();
+
+        var middleware = new ResponseCacheMiddleware(async c =>
+        {
+            calls++;
+            c.Response.StatusCode = StatusCodes.Status200OK;
+            c.Response.ContentType = "application/json";
+            await c.Response.Body.WriteAsync(Encoding.UTF8.GetBytes("first"));
+            await c.Response.Body.FlushAsync();
+            liveAfterFlush = (int)sink.Length;
+            await c.Response.Body.WriteAsync(Encoding.UTF8.GetBytes("second"));
+        }, options, cache, metrics);
+
+        var first = new DefaultHttpContext();
+        first.Features.Set<IHttpResponseBodyFeature>(new StreamResponseBodyFeature(sink));
+        first.Request.Method = "GET";
+        first.Request.Path = "/stream";
+        first.Request.Host = new HostString("gw.test");
+
+        await middleware.Invoke(first);
+
+        Equal(5, liveAfterFlush, "首块 Flush 后必须立刻到达客户端（不能等后端写完才整段吐出）");
+        Equal("firstsecond", Encoding.UTF8.GetString(sink.ToArray()), "流式响应内容应完整");
+        Equal(1L, metrics.GetGovernanceSnapshot().CacheStores, "未超上限的流式响应仍应写入缓存");
+
+        var second = new DefaultHttpContext();
+        second.Request.Method = "GET";
+        second.Request.Path = "/stream";
+        second.Request.Host = new HostString("gw.test");
+        second.Response.Body = new MemoryStream();
+        await middleware.Invoke(second);
+
+        Equal(1, calls, "第二次应命中缓存（流式响应同样可缓存）");
+        Equal("firstsecond", Encoding.UTF8.GetString(((MemoryStream)second.Response.Body).ToArray()), "缓存体应完整");
+    }
+
+    private static async Task TestCacheSkipsEventStream()
+    {
+        var options = new CacheOptions
+        {
+            Enabled = true,
+            DefaultTtlSeconds = 30,
+            MaxCacheEntries = 100,
+            CacheableStatusCodes = new[] { StatusCodes.Status200OK }
+        };
+        var cache = new SimpleMemoryCache();
+        var calls = 0;
+        var middleware = new ResponseCacheMiddleware(async c =>
+        {
+            calls++;
+            c.Response.StatusCode = StatusCodes.Status200OK;
+            c.Response.ContentType = "text/event-stream";
+            await c.Response.Body.WriteAsync(Encoding.UTF8.GetBytes("data: x\n\n"));
+            await c.Response.Body.FlushAsync();
+        }, options, cache);
+
+        for (var i = 0; i < 2; i++)
+        {
+            var ctx = NewContext("/sse");
+            ctx.Request.Host = new HostString("gw.test");
+            await middleware.Invoke(ctx);
+        }
+
+        Equal(2, calls, "text/event-stream 不应被缓存（长连接流不适用于响应缓存）");
+        Equal(0, cache.Count, "事件流不应占用缓存条目");
+    }
+
+    private static async Task TestCacheKeyIsolation()
+    {
+        var options = new CacheOptions
+        {
+            Enabled = true,
+            DefaultTtlSeconds = 30,
+            MaxCacheEntries = 100,
+            CacheableStatusCodes = new[] { StatusCodes.Status200OK }
+        };
+        var (metrics, _, _) = NewMetrics();
+        var cache = new SimpleMemoryCache();
+        var calls = 0;
+        var middleware = new ResponseCacheMiddleware(async c =>
+        {
+            calls++;
+            c.Response.StatusCode = StatusCodes.Status200OK;
+            c.Response.ContentType = "text/plain";
+            if (c.Request.Path == "/enc")
+            {
+                c.Response.Headers.Vary = "Accept-Encoding";
+                if (c.Request.Headers.AcceptEncoding.ToString() == "gzip")
+                {
+                    c.Response.Headers.ContentEncoding = "gzip";
+                    await c.Response.Body.WriteAsync(new byte[] { 0x1f, 0x8b, 0x08, 0x00 });
+                }
+                else
+                {
+                    await c.Response.Body.WriteAsync(Encoding.UTF8.GetBytes("plain"));
+                }
+                return;
+            }
+            await c.Response.Body.WriteAsync(Encoding.UTF8.GetBytes("host:" + c.Request.Host.Value));
+        }, options, cache, metrics);
+
+        static DefaultHttpContext Req(string path, string host, string? acceptEncoding = null)
+        {
+            var ctx = new DefaultHttpContext();
+            ctx.Request.Method = "GET";
+            ctx.Request.Path = path;
+            ctx.Request.Host = new HostString(host);
+            if (acceptEncoding is not null) ctx.Request.Headers.AcceptEncoding = acceptEncoding;
+            ctx.Response.Body = new MemoryStream();
+            return ctx;
+        }
+
+        var a1 = Req("/same", "a.example.com");
+        await middleware.Invoke(a1);
+        var b1 = Req("/same", "b.example.com");
+        await middleware.Invoke(b1);
+        var a2 = Req("/same", "a.example.com");
+        await middleware.Invoke(a2);
+
+        Equal("host:a.example.com", Encoding.UTF8.GetString(((MemoryStream)a2.Response.Body).ToArray()),
+            "不同 Host 不得串缓存，A 站点应命中自己的项");
+        Equal("host:b.example.com", Encoding.UTF8.GetString(((MemoryStream)b1.Response.Body).ToArray()),
+            "B 站点应得到自己的内容");
+        Equal(2, calls, "同 Host 命中、跨 Host 未命中");
+
+        var g1 = Req("/enc", "a.example.com", "gzip");
+        await middleware.Invoke(g1);
+        var g2 = Req("/enc", "a.example.com", "gzip");
+        await middleware.Invoke(g2);
+
+        Equal(3, calls, "gzip 变体第二次应命中缓存");
+        Equal("gzip", g2.Response.Headers.ContentEncoding.ToString(),
+            "缓存命中必须恢复 Content-Encoding，否则客户端会拿到乱码");
+        Equal("text/plain", g2.Response.ContentType, "缓存命中应恢复 Content-Type");
+        Check(g2.Response.Headers.Vary.ToString().Contains("Accept-Encoding", StringComparison.Ordinal),
+            "缓存命中应恢复 Vary");
+        Equal(4L, ((MemoryStream)g2.Response.Body).Length, "缓存体应为原始 gzip 字节");
+
+        var p1 = Req("/enc", "a.example.com", "identity");
+        await middleware.Invoke(p1);
+
+        Equal(4, calls, "不同 Accept-Encoding 不得命中同一缓存条目");
+        Check(!p1.Response.Headers.ContainsKey("Content-Encoding"), "未压缩变体不应带 Content-Encoding");
+        Equal("plain", Encoding.UTF8.GetString(((MemoryStream)p1.Response.Body).ToArray()), "未压缩变体内容");
+    }
+
+    private static async Task TestCacheSkipsUnsupportedVary()
+    {
+        var options = new CacheOptions
+        {
+            Enabled = true,
+            DefaultTtlSeconds = 30,
+            MaxCacheEntries = 100,
+            CacheableStatusCodes = new[] { StatusCodes.Status200OK }
+        };
+        var cache = new SimpleMemoryCache();
+        var calls = 0;
+        var middleware = new ResponseCacheMiddleware(async c =>
+        {
+            calls++;
+            c.Response.StatusCode = StatusCodes.Status200OK;
+            c.Response.ContentType = "text/plain";
+            c.Response.Headers.Vary = "Origin";
+            await c.Response.Body.WriteAsync(Encoding.UTF8.GetBytes("vary"));
+        }, options, cache);
+
+        for (var i = 0; i < 2; i++)
+        {
+            var ctx = NewContext("/vary?k=1");
+            ctx.Request.Host = new HostString("gw.test");
+            await middleware.Invoke(ctx);
+        }
+
+        Equal(2, calls, "Vary: Origin 的响应无法仅用当前 key 区分，必须不缓存");
+    }
+
+    private static async Task TestCacheResponsePolicies()
+    {
+        var options = new CacheOptions
+        {
+            Enabled = true,
+            DefaultTtlSeconds = 30,
+            MaxCacheEntries = 100,
+            CacheableStatusCodes = new[] { StatusCodes.Status200OK }
+        };
+        var (metrics, _, _) = NewMetrics();
+        var cache = new SimpleMemoryCache();
+        var calls = 0;
+        var middleware = new ResponseCacheMiddleware(async c =>
+        {
+            calls++;
+            c.Response.StatusCode = StatusCodes.Status200OK;
+            c.Response.ContentType = "text/plain";
+            switch (c.Request.Path.Value)
+            {
+                case "/no-store":
+                    c.Response.Headers.CacheControl = "no-store";
+                    break;
+                case "/private":
+                    c.Response.Headers.CacheControl = "private, max-age=60";
+                    break;
+                case "/no-cache":
+                    c.Response.Headers.CacheControl = "no-cache";
+                    break;
+                case "/zero":
+                    c.Response.Headers.CacheControl = "public, max-age=0";
+                    break;
+                case "/cookie":
+                    c.Response.Headers.CacheControl = "public, max-age=60";
+                    c.Response.Headers.SetCookie = "sid=abc; Path=/";
+                    break;
+                case "/big-known":
+                    c.Response.Headers.CacheControl = "public, max-age=60";
+                    c.Response.ContentLength = 8L * 1024 * 1024 + 1;
+                    break;
+                default:
+                    c.Response.Headers.CacheControl = "public, max-age=60";
+                    break;
+            }
+            await c.Response.Body.WriteAsync(Encoding.UTF8.GetBytes("ok:" + c.Request.Path));
+        }, options, cache, metrics);
+
+        foreach (var path in new[] { "/no-store", "/private", "/no-cache", "/zero", "/cookie", "/big-known" })
+        {
+            for (var i = 0; i < 2; i++)
+            {
+                var ctx = NewContext(path);
+                ctx.Request.QueryString = new QueryString("?k=1");
+                ctx.Request.Host = new HostString("gw.test");
+                await middleware.Invoke(ctx);
+                Equal("ok:" + path, Encoding.UTF8.GetString(((MemoryStream)ctx.Response.Body).ToArray()),
+                    $"{path} 即使不缓存也必须完整透传给客户端");
+            }
+        }
+        Equal(12, calls, "禁止缓存的响应每次请求都必须回源");
+        Equal(0, cache.Count, "禁止缓存的响应不得写入缓存");
+
+        // Range 请求直接绕过缓存（即使响应是 200）。
+        for (var i = 0; i < 2; i++)
+        {
+            var ctx = NewContext("/range");
+            ctx.Request.QueryString = new QueryString("?k=1");
+            ctx.Request.Host = new HostString("gw.test");
+            ctx.Request.Headers.Range = "bytes=0-1";
+            await middleware.Invoke(ctx);
+        }
+        Equal(14, calls, "Range 请求不得命中缓存");
+        Equal(2L, metrics.GetGovernanceSnapshot().CacheBypassed, "Range 请求应计绕过");
+
+        // 长度未知但实际超过 8MB：必须停止捕获并释放缓冲，后续仍完整透传。
+        var bigCalls = 0;
+        var bigMiddleware = new ResponseCacheMiddleware(async c =>
+        {
+            bigCalls++;
+            c.Response.StatusCode = StatusCodes.Status200OK;
+            c.Response.ContentType = "application/octet-stream";
+            c.Response.Headers.CacheControl = "public, max-age=60";
+            var chunk = new byte[1024 * 1024];
+            for (var i = 0; i < 9; i++) await c.Response.Body.WriteAsync(chunk);
+        }, options, cache);
+        var big1 = NewContext("/unknown-big");
+        big1.Request.Host = new HostString("gw.test");
+        await bigMiddleware.Invoke(big1);
+        var big2 = NewContext("/unknown-big");
+        big2.Request.Host = new HostString("gw.test");
+        await bigMiddleware.Invoke(big2);
+        Equal(2, bigCalls, "超过 8MB 的响应不应被缓存");
+        Equal(9L * 1024 * 1024, ((MemoryStream)big1.Response.Body).Length, "超限后剩余字节仍必须完整透传");
+        Equal(0, cache.Count, "超限响应不得占用缓存条目");
+
+        // 正常公开可缓存响应仍应命中。
+        var ok1 = NewContext("/ok");
+        ok1.Request.QueryString = new QueryString("?k=1");
+        ok1.Request.Host = new HostString("gw.test");
+        await middleware.Invoke(ok1);
+        var ok2 = NewContext("/ok");
+        ok2.Request.QueryString = new QueryString("?k=1");
+        ok2.Request.Host = new HostString("gw.test");
+        await middleware.Invoke(ok2);
+        Equal(15, calls, "正常公开响应应命中缓存");
+        Equal(1, cache.Count, "正常公开响应应写入一条缓存");
+        Equal("ok:/ok", Encoding.UTF8.GetString(((MemoryStream)ok2.Response.Body).ToArray()), "缓存内容");
+        Equal("public, max-age=60", ok2.Response.Headers.CacheControl.ToString(), "缓存命中应恢复 Cache-Control");
+    }
+
+    private static async Task TestCompressionChunkedStartSkipsSmall()
+    {
+        var payload = Encoding.UTF8.GetBytes("small-chunked-body");
+
+        // 先 StartAsync（头即将发出）再写小块：旧实现会在 StartAsync 里 force 成压缩。
+        var (startedSmall, startedBody) = await RunCompressionAsync(new CompressionOptions(), async c =>
+        {
+            c.Response.ContentType = JsonContentType;
+            await c.Features.Get<IHttpResponseBodyFeature>()!.StartAsync();
+            await c.Response.Body.WriteAsync(payload.AsMemory());
+        });
+        Check(!startedSmall.Response.Headers.ContainsKey("Content-Encoding"),
+            "StartAsync 时不足阈值的小响应不得被压缩");
+        Check(startedBody.SequenceEqual(payload), "StartAsync 小响应应原样透传");
+
+        // 先写不足阈值的一块，再 StartAsync，再写剩余部分：字节顺序必须保持且不压缩。
+        var (buffered, bufferedBody) = await RunCompressionAsync(new CompressionOptions(), async c =>
+        {
+            c.Response.ContentType = JsonContentType;
+            await c.Response.Body.WriteAsync(payload.AsMemory(0, 6));
+            await c.Features.Get<IHttpResponseBodyFeature>()!.StartAsync();
+            await c.Response.Body.WriteAsync(payload.AsMemory(6));
+        });
+        Check(!buffered.Response.Headers.ContainsKey("Content-Encoding"),
+            "缓冲不足阈值后 StartAsync 应锁定透传");
+        Check(bufferedBody.SequenceEqual(payload), "已缓冲前缀与后续字节必须按顺序完整写出");
+    }
+
+    private static async Task TestRetryDropsPartialPrefixOnError()
+    {
+        var (metrics, _, _) = NewMetrics();
+        var sink = new MemoryStream();
+        var context = new DefaultHttpContext();
+        context.Features.Set<IHttpResponseBodyFeature>(new StreamResponseBodyFeature(sink));
+        context.Request.Method = "GET";
+
+        var attempts = 0;
+        var middleware = new RetryMiddleware(async c =>
+        {
+            attempts++;
+            // 502 会进入前缀缓冲（可重试），随后上游写出半截错误页才断连。
+            c.Response.StatusCode = StatusCodes.Status502BadGateway;
+            c.Response.ContentType = "text/plain";
+            await c.Response.Body.WriteAsync(Encoding.UTF8.GetBytes("partial-502"));
+            throw new IOException("upstream reset");
+        }, new RetryOptions { Enabled = true, MaxRetries = 1, RetryOnConnectionError = true }, metrics);
+
+        var threw = false;
+        try
+        {
+            await middleware.Invoke(context);
+        }
+        catch (IOException)
+        {
+            threw = true;
+        }
+
+        Check(threw, "上游连接异常应向上抛出，由外层 500 兜底");
+        Equal(2, attempts, "连接异常应重试一次");
+        Equal(0L, sink.Length, "上游写出半截后断连时不得把截断内容发给客户端");
+        Equal(1L, metrics.GetGovernanceSnapshot().RetryExhausted, "重试预算耗尽计数");
+        Equal(1L, metrics.GetGovernanceSnapshot().RetryFailures, "重试失败计数");
+    }
+
+    private static async Task TestLocationRewriteOnStarting()
+    {
+        var options = new LocationRewriteOptions { Enabled = true, UseRequestHostAsPublic = true };
+
+        var feature = new TestResponseFeature();
+        var context = new DefaultHttpContext();
+        context.Features.Set<IHttpResponseFeature>(feature);
+        context.Request.Method = "GET";
+        context.Request.Scheme = "https";
+        context.Request.Host = new HostString("gw.example.com");
+
+        var middleware = new LocationRewriteMiddleware(async c =>
+        {
+            c.Response.StatusCode = StatusCodes.Status302Found;
+            c.Response.Headers.Location = "http://127.0.0.1:5101/login?next=1#top";
+            await feature.TriggerOnStartingAsync(); // 模拟服务器在发送响应头前触发 OnStarting
+            feature.HasStarted = true;               // await _next 返回时响应已开始（旧实现会在这里跳过）
+        }, options);
+
+        await middleware.Invoke(context);
+
+        Equal("https://gw.example.com/login?next=1#top", feature.Headers.Location.ToString(),
+            "内网后端 Location 必须在头发出前改写为公网入口（响应已 Start 也要生效）");
+
+        // 外部 OAuth 跳转不得被改成网关主机
+        var oauthFeature = new TestResponseFeature();
+        var oauthContext = new DefaultHttpContext();
+        oauthContext.Features.Set<IHttpResponseFeature>(oauthFeature);
+        oauthContext.Request.Method = "GET";
+        oauthContext.Request.Scheme = "https";
+        oauthContext.Request.Host = new HostString("gw.example.com");
+        var oauthMw = new LocationRewriteMiddleware(async c =>
+        {
+            c.Response.StatusCode = StatusCodes.Status302Found;
+            c.Response.Headers.Location = "https://accounts.example.org/oauth/authorize?client_id=abc";
+            await oauthFeature.TriggerOnStartingAsync();
+            oauthFeature.HasStarted = true;
+        }, options);
+        await oauthMw.Invoke(oauthContext);
+        Equal("https://accounts.example.org/oauth/authorize?client_id=abc", oauthFeature.Headers.Location.ToString(),
+            "外部域名跳转应保持原样，不能被改写为网关主机");
+
+        // 同主机但 scheme 不同（后端误发 http）应收敛为当前 https 公网入口
+        var sameFeature = new TestResponseFeature();
+        var sameContext = new DefaultHttpContext();
+        sameContext.Features.Set<IHttpResponseFeature>(sameFeature);
+        sameContext.Request.Method = "GET";
+        sameContext.Request.Scheme = "https";
+        sameContext.Request.Host = new HostString("gw.example.com");
+        var sameMw = new LocationRewriteMiddleware(async c =>
+        {
+            c.Response.StatusCode = StatusCodes.Status302Found;
+            c.Response.Headers.Location = "http://gw.example.com/next";
+            await sameFeature.TriggerOnStartingAsync();
+            sameFeature.HasStarted = true;
+        }, options);
+        await sameMw.Invoke(sameContext);
+        Equal("https://gw.example.com/next", sameFeature.Headers.Location.ToString(),
+            "同主机 Location 应收敛到请求的公网 scheme");
+
+        // 显式规则（含相对 Location）
+        var ruleFeature = new TestResponseFeature();
+        var ruleContext = new DefaultHttpContext();
+        ruleContext.Features.Set<IHttpResponseFeature>(ruleFeature);
+        ruleContext.Request.Method = "GET";
+        ruleContext.Request.Host = new HostString("gw.example.com");
+        var ruleMw = new LocationRewriteMiddleware(async c =>
+        {
+            c.Response.StatusCode = StatusCodes.Status302Found;
+            c.Response.Headers.Location = "/internal/old/path";
+            await ruleFeature.TriggerOnStartingAsync();
+            ruleFeature.HasStarted = true;
+        }, new LocationRewriteOptions
+        {
+            Enabled = true,
+            UseRequestHostAsPublic = false,
+            Rules = new[] { new LocationRewriteRule { Match = "/internal/old", Replace = "/public/new" } }
+        });
+        await ruleMw.Invoke(ruleContext);
+        Equal("/public/new/path", ruleFeature.Headers.Location.ToString(), "显式前缀规则应生效");
+    }
+
+    private static async Task TestCorsOriginsAndVary()
+    {
+        var options = new CorsOptions
+        {
+            AllowedOrigins = new[] { "https://app.example" },
+            AllowedMethods = new[] { "GET", "POST" },
+            AllowedHeaders = new[] { "Content-Type" }
+        };
+
+        // 1) 不匹配的来源：不得下发 Access-Control-Allow-Origin: null，且必须带 Vary: Origin。
+        var feature = new TestResponseFeature();
+        var denied = new DefaultHttpContext();
+        denied.Features.Set<IHttpResponseFeature>(feature);
+        denied.Request.Method = "GET";
+        denied.Request.Headers.Origin = "https://evil.example";
+        var deniedCalls = 0;
+        var deniedMw = new CorsMiddleware(async c =>
+        {
+            deniedCalls++;
+            // 模拟下游（YARP 复制上游头）覆盖掉入口写入的 Vary，OnStarting 必须兜底补回。
+            c.Response.Headers.Vary = "Accept-Encoding";
+            await feature.TriggerOnStartingAsync();
+            feature.HasStarted = true;
+        }, options);
+        await deniedMw.Invoke(denied);
+        Equal(1, deniedCalls, "非预检请求应继续调用下游");
+        Check(!feature.Headers.ContainsKey("Access-Control-Allow-Origin"),
+            "不匹配来源不得写入 Access-Control-Allow-Origin（尤其不能是 null）");
+        Check(!feature.Headers.ContainsKey("Access-Control-Allow-Methods")
+              && !feature.Headers.ContainsKey("Access-Control-Allow-Headers"),
+            "不匹配来源不应下发 Allow-Methods / Allow-Headers");
+        var deniedVary = feature.Headers.Vary.ToString();
+        Check(deniedVary.Contains("Accept-Encoding", StringComparison.OrdinalIgnoreCase)
+              && deniedVary.Contains("Origin", StringComparison.OrdinalIgnoreCase),
+            $"Vary 应同时保留下游的 Accept-Encoding 与 Origin，实际：{deniedVary}");
+
+        // 2) 允许的来源：回显精确 Origin，并带 CORS 头与 Vary: Origin。
+        var allowedFeature = new TestResponseFeature();
+        var allowed = new DefaultHttpContext();
+        allowed.Features.Set<IHttpResponseFeature>(allowedFeature);
+        allowed.Request.Method = "GET";
+        allowed.Request.Headers.Origin = "https://app.example";
+        var allowedMw = new CorsMiddleware(c =>
+        {
+            c.Response.Headers.Vary = "Origin"; // 下游重复添加 Origin 不应产生重复项
+            return Task.CompletedTask;
+        }, options);
+        await allowedMw.Invoke(allowed);
+        Equal("https://app.example", allowedFeature.Headers["Access-Control-Allow-Origin"].ToString(),
+            "允许来源应回显请求 Origin");
+        Equal("GET,POST", allowedFeature.Headers["Access-Control-Allow-Methods"].ToString(),
+            "应下发配置的 Allow-Methods");
+        Equal("Content-Type", allowedFeature.Headers["Access-Control-Allow-Headers"].ToString(),
+            "应下发配置的 Allow-Headers");
+        Equal("Origin", allowedFeature.Headers.Vary.ToString(), "Vary: Origin 不应重复追加");
+
+        // 3) 不匹配来源的预检：204、无 CORS 头、不调用下游。
+        var preflightCalls = 0;
+        var preflight = new DefaultHttpContext();
+        preflight.Request.Method = "OPTIONS";
+        preflight.Request.Headers.Origin = "https://evil.example";
+        preflight.Response.Body = new MemoryStream();
+        var preflightMw = new CorsMiddleware(_ => { preflightCalls++; return Task.CompletedTask; }, options);
+        await preflightMw.Invoke(preflight);
+        Equal(0, preflightCalls, "预检请求不应转发到下游");
+        Equal(StatusCodes.Status204NoContent, preflight.Response.StatusCode, "预检返回 204");
+        Check(!preflight.Response.Headers.ContainsKey("Access-Control-Allow-Origin"),
+            "拒绝的预检不得包含 ACAO");
+        Check(preflight.Response.Headers.Vary.ToString().Contains("Origin", StringComparison.OrdinalIgnoreCase),
+            "预检响应也应带 Vary: Origin");
+
+        // 4) 无 Origin 且配置了白名单：不下发 ACAO，但仍需 Vary: Origin 防缓存污染。
+        var noOrigin = new DefaultHttpContext();
+        noOrigin.Request.Method = "GET";
+        noOrigin.Response.Body = new MemoryStream();
+        var noOriginMw = new CorsMiddleware(_ => Task.CompletedTask, options);
+        await noOriginMw.Invoke(noOrigin);
+        Check(!noOrigin.Response.Headers.ContainsKey("Access-Control-Allow-Origin"),
+            "无 Origin 请求不应下发 ACAO");
+        Check(noOrigin.Response.Headers.Vary.ToString().Contains("Origin", StringComparison.OrdinalIgnoreCase),
+            "无 Origin 的响应也要 Vary: Origin");
+
+        // 5) 空列表保持通配语义。
+        var wildcard = new DefaultHttpContext();
+        wildcard.Request.Method = "GET";
+        wildcard.Response.Body = new MemoryStream();
+        var wildcardMw = new CorsMiddleware(_ => Task.CompletedTask, new CorsOptions());
+        await wildcardMw.Invoke(wildcard);
+        Equal("*", wildcard.Response.Headers["Access-Control-Allow-Origin"].ToString(),
+            "AllowedOrigins 为空时保持通配 *");
+    }
+
+    private static async Task TestJwtHs256CacheAndAuth()
+    {
+        // 32 个纯字母数字字符：旧实现会误判成 Base64；新默认按 UTF-8 原文解释。
+        const string secret = "0123456789abcdef0123456789abcdef";
+        var rawKey = Encoding.UTF8.GetBytes(secret);
+        var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        var token = CreateJwt(new { alg = "HS256", typ = "JWT" },
+            new { sub = "alice", exp = now + 300 }, data => HmacSign(rawKey, data));
+
+        var options = new JwtOptions { Enabled = true, Secret = secret };
+        Check(JwtToken.TryValidate(token, options, out var subject),
+            "auto 模式对无 Base64 标记的纯字母数字密钥应按 UTF-8 校验");
+        Equal("alice", subject, "应返回 sub 声明");
+
+        // 显式 UTF-8 也应一致。
+        options.SecretEncoding = "utf8";
+        Check(JwtToken.TryValidate(token, options, out subject), "显式 utf8 应校验通过");
+
+        // 显式 Base64：同一密钥字符串以 Base64 解码后的 24 字节作为 HMAC key。
+        options.SecretEncoding = "base64";
+        var decodedKey = Convert.FromBase64String(secret);
+        var base64Token = CreateJwt(new { alg = "HS256", typ = "JWT" },
+            new { sub = "base64-user", exp = now + 300 }, data => HmacSign(decodedKey, data));
+        Check(JwtToken.TryValidate(base64Token, options, out subject), "显式 base64 应校验通过");
+        Equal("base64-user", subject, "返回 base64 token 的 sub");
+        Check(!JwtToken.TryValidate(token, options, out _), "显式 base64 不应接受按 UTF-8 原文签名的 token");
+
+        // 热重载改密钥：同一 JwtOptions 实例上的缓存必须失效重建。
+        var newSecret = "fedcba9876543210fedcba9876543210";
+        var newKey = Encoding.UTF8.GetBytes(newSecret);
+        var newToken = CreateJwt(new { alg = "HS256", typ = "JWT" },
+            new { sub = "bob", exp = now + 300 }, data => HmacSign(newKey, data));
+        options.SecretEncoding = "utf8";
+        options.Secret = newSecret;
+        Check(!JwtToken.TryValidate(token, options, out _), "密钥变更后旧 token 必须失效");
+        Check(JwtToken.TryValidate(newToken, options, out subject), "密钥变更后新 token 应立即可用");
+        Equal("bob", subject, "新 token 的 sub");
+
+        // 错误密钥编码不能静默回退。
+        options.SecretEncoding = "base64";
+        options.Secret = "not-base64!";
+        Check(!JwtToken.TryValidate(newToken, options, out _), "非法 base64 密钥应校验失败");
+
+        // 中间件：有效 Bearer 透传 sub；无效/缺失返回 401 且不调用下游。
+        var validOptions = new AuthOptions { Jwt = new JwtOptions { Enabled = true, Secret = secret, SecretEncoding = "utf8" } };
+        var nextCalls = 0;
+        var mw = new JwtAuthMiddleware(c =>
+        {
+            nextCalls++;
+            Equal("alice", c.Request.Headers["X-Jwt-Sub"].ToString(), "应把 sub 写入 X-Jwt-Sub 头");
+            return Task.CompletedTask;
+        }, validOptions);
+        var okCtx = new DefaultHttpContext();
+        okCtx.Request.Headers.Authorization = "Bearer " + token;
+        okCtx.Response.Body = new MemoryStream();
+        await mw.Invoke(okCtx);
+        Equal(1, nextCalls, "有效 JWT 应放行");
+        Equal("alice", okCtx.Items["JwtSubject"], "JwtSubject 应写入 Items");
+
+        var rejectCtx = new DefaultHttpContext();
+        rejectCtx.Request.Headers.Authorization = "Bearer bad.token.value";
+        rejectCtx.Response.Body = new MemoryStream();
+        await mw.Invoke(rejectCtx);
+        Equal(1, nextCalls, "无效 JWT 不应调用下游");
+        Equal(StatusCodes.Status401Unauthorized, rejectCtx.Response.StatusCode, "无效 JWT 返回 401");
+        Equal("Bearer", rejectCtx.Response.Headers.WWWAuthenticate.ToString(), "应返回 WWW-Authenticate");
+    }
+
+    private static async Task TestJwtRs256PoolAndRotation()
+    {
+        using var rsa1 = RSA.Create(2048);
+        using var rsa2 = RSA.Create(2048);
+        var pem1 = rsa1.ExportSubjectPublicKeyInfoPem();
+        var pem2 = rsa2.ExportSubjectPublicKeyInfoPem();
+
+        var token1 = CreateRs256Token(rsa1, "rsa-user");
+        var options = new JwtOptions { Enabled = true, PublicKeyPem = pem1 };
+
+        // 首次调用解析公钥；随后多线程并发校验，确保 RSA 实例不会因共享而互相破坏。
+        Check(JwtToken.TryValidate(token1, options, out var subject), "RS256 首次校验应通过");
+        Equal("rsa-user", subject, "RS256 sub");
+
+        var tasks = Enumerable.Range(0, 16).Select(_ => Task.Run(() =>
+        {
+            for (var i = 0; i < 8; i++)
+            {
+                Check(JwtToken.TryValidate(token1, options, out var s) && s == "rsa-user",
+                    "并发 RS256 校验必须全部通过（RSA 实例池隔离）");
+            }
+        })).ToArray();
+        await Task.WhenAll(tasks);
+
+        // 裸 Base64 SPKI 回退路径。
+        var rawPemOptions = new JwtOptions
+        {
+            Enabled = true,
+            PublicKeyPem = Convert.ToBase64String(rsa1.ExportSubjectPublicKeyInfo())
+        };
+        Check(JwtToken.TryValidate(token1, rawPemOptions, out _), "裸 Base64 SPKI 公钥应可解析");
+
+        // 热重载换公钥：旧 token 失效，新公钥签发的 token 生效。
+        var token2 = CreateRs256Token(rsa2, "rotated-user");
+        options.PublicKeyPem = pem2;
+        Check(!JwtToken.TryValidate(token1, options, out _), "公钥轮换后旧 token 必须失效");
+        Check(JwtToken.TryValidate(token2, options, out subject), "公钥轮换后新 token 应立即生效");
+        Equal("rotated-user", subject, "轮换后 sub");
+
+        // 非法 PEM 直接拒绝且不抛异常。
+        options.PublicKeyPem = "not a pem";
+        Check(!JwtToken.TryValidate(token2, options, out _), "非法公钥应校验失败");
+    }
+
+    private static async Task TestNginxAccessLogTrustAndRotation()
+    {
+        var dir = NewTempDir();
+        try
+        {
+            var path = Path.Combine(dir, "access.log");
+            var options = new NginxAccessLogOptions
+            {
+                Enabled = true,
+                Path = path,
+                Format = "combined"
+            };
+
+            // 1) remote_addr 只认 Connection.RemoteIpAddress（ForwardedHeaders 还原结果），
+            //    绝不读取未受信任的原始 X-Forwarded-For。
+            using (var writer = new NginxAccessLogWriter(options))
+            {
+                var mw = new NginxAccessLogMiddleware(async c =>
+                {
+                    c.Response.StatusCode = StatusCodes.Status200OK;
+                    await c.Response.WriteAsync("ok");
+                }, options, writer);
+
+                var ctx = new DefaultHttpContext();
+                ctx.Request.Method = "GET";
+                ctx.Request.Path = "/api/x";
+                ctx.Request.QueryString = new QueryString("?a=1");
+                ctx.Request.Protocol = "HTTP/1.1";
+                ctx.Request.Headers["X-Forwarded-For"] = "1.2.3.4"; // 外部伪造，必须被忽略
+                ctx.Request.Headers["User-Agent"] = "test-agent";
+                ctx.Connection.RemoteIpAddress = IPAddress.Parse("203.0.113.9");
+                ctx.Response.Body = new MemoryStream();
+
+                await mw.Invoke(ctx);
+            }
+
+            var lines = File.ReadAllLines(path);
+            Equal(1, lines.Length, "应写出 1 行访问日志");
+            Check(lines[0].StartsWith("203.0.113.9 - - [", StringComparison.Ordinal),
+                "remote_addr 必须是连接对端（或浏览器已还原的）IP：" + lines[0]);
+            Check(!lines[0].Contains("1.2.3.4", StringComparison.Ordinal),
+                "原始 X-Forwarded-For 不得污染访问日志");
+            Check(lines[0].Contains("\"GET /api/x?a=1 HTTP/1.1\" 200 2", StringComparison.Ordinal),
+                "请求行/状态码/响应字节统计应正确：" + lines[0]);
+
+            // 2) 轮转：达到 MaxFileBytes 后滚动到 .1，继续写新文件，Dispose 时刷盘。
+            var rotateDir = NewTempDir();
+            try
+            {
+                var rotatePath = Path.Combine(rotateDir, "access.log");
+                var rotateOptions = new NginxAccessLogOptions
+                {
+                    Path = rotatePath,
+                    MaxFileBytes = 120,
+                    RetainedFiles = 2
+                };
+                using (var writer = new NginxAccessLogWriter(rotateOptions))
+                {
+                    for (var i = 0; i < 5; i++) writer.WriteLine("line-" + i + "-" + new string('x', 40));
+                }
+                Check(File.Exists(rotatePath), "当前日志文件应存在");
+                Check(File.Exists(rotatePath + ".1"), "超过阈值后应轮转出 .1 文件");
+                Check(File.ReadAllLines(rotatePath).Length >= 1, "轮转后新文件仍应有内容");
+                Check(File.ReadAllText(rotatePath + ".1").Contains("line-0-", StringComparison.Ordinal),
+                    "最早写入的内容应进入轮转文件");
+            }
+            finally
+            {
+                TryDelete(rotateDir);
+            }
+        }
+        finally
+        {
+            TryDelete(dir);
+        }
+    }
+
+    private static byte[] HmacSign(byte[] key, byte[] data)
+    {
+        using var hmac = new HMACSHA256(key);
+        return hmac.ComputeHash(data);
+    }
+
+    private static string CreateJwt(object header, object payload, Func<byte[], byte[]> signer)
+    {
+        var headerPart = Base64UrlEncode(JsonSerializer.SerializeToUtf8Bytes(header));
+        var payloadPart = Base64UrlEncode(JsonSerializer.SerializeToUtf8Bytes(payload));
+        var data = Encoding.UTF8.GetBytes(headerPart + "." + payloadPart);
+        return headerPart + "." + payloadPart + "." + Base64UrlEncode(signer(data));
+    }
+
+    private static string CreateRs256Token(RSA rsa, string subject)
+    {
+        return CreateJwt(
+            new { alg = "RS256", typ = "JWT" },
+            new { sub = subject, exp = DateTimeOffset.UtcNow.AddMinutes(5).ToUnixTimeSeconds() },
+            data => rsa.SignData(data, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1));
+    }
+
+    private static string Base64UrlEncode(byte[] bytes)
+        => Convert.ToBase64String(bytes).TrimEnd('=').Replace('+', '-').Replace('/', '_');
+
+    private static async Task TestRetryPoolReuseIsolation()
+    {
+        var options = new RetryOptions
+        {
+            Enabled = true,
+            MaxRetries = 1,
+            RetryOnConnectionError = true,
+            RetryableStatusCodes = new[] { 502, 504 }
+        };
+
+        // 缓冲流对象池化后，每个请求结束必须彻底复位，避免把上一次的前缀/直通标志带给下一个请求。
+        for (var round = 0; round < 12; round++)
+        {
+            // 1) 502 -> 200 重放（本次请求会占用前缀缓冲）
+            var replaySink = new MemoryStream();
+            var replayCtx = new DefaultHttpContext();
+            replayCtx.Features.Set<IHttpResponseBodyFeature>(new StreamResponseBodyFeature(replaySink));
+            replayCtx.Request.Method = "GET";
+            var attempts = 0;
+            var replayMw = new RetryMiddleware(async c =>
+            {
+                attempts++;
+                if (attempts == 1)
+                {
+                    c.Response.StatusCode = StatusCodes.Status502BadGateway;
+                    await c.Response.Body.WriteAsync(Encoding.UTF8.GetBytes("bad-" + round));
+                    return;
+                }
+                c.Response.StatusCode = StatusCodes.Status200OK;
+                await c.Response.Body.WriteAsync(Encoding.UTF8.GetBytes("ok-" + round));
+            }, options);
+            await replayMw.Invoke(replayCtx);
+            Equal(2, attempts, "502 应触发一次重试");
+            Equal("ok-" + round, Encoding.UTF8.GetString(replaySink.ToArray()),
+                "重放请求不得混入上次或首次失败的缓冲内容");
+
+            // 2) 紧随其后的 200 必须直接透传，且不能带出上一请求的残留前缀
+            var passSink = new MemoryStream();
+            var passCtx = new DefaultHttpContext();
+            passCtx.Features.Set<IHttpResponseBodyFeature>(new StreamResponseBodyFeature(passSink));
+            passCtx.Request.Method = "GET";
+            var passCalls = 0;
+            var passMw = new RetryMiddleware(async c =>
+            {
+                passCalls++;
+                c.Response.StatusCode = StatusCodes.Status200OK;
+                await c.Response.Body.WriteAsync(Encoding.UTF8.GetBytes("plain-" + round));
+            }, options);
+            await passMw.Invoke(passCtx);
+            Equal(1, passCalls, "200 响应不应重试");
+            Equal("plain-" + round, Encoding.UTF8.GetString(passSink.ToArray()), "200 直通内容必须完整且无残留");
+
+            // 3) 超过 64KB 前缀上限的大响应切直通
+            var bigSink = new MemoryStream();
+            var bigCtx = new DefaultHttpContext();
+            bigCtx.Features.Set<IHttpResponseBodyFeature>(new StreamResponseBodyFeature(bigSink));
+            bigCtx.Request.Method = "GET";
+            var bigPayload = new byte[100_000];
+            Array.Fill(bigPayload, (byte)(round + 1));
+            var bigMw = new RetryMiddleware(async c =>
+            {
+                c.Response.StatusCode = StatusCodes.Status200OK;
+                await c.Response.Body.WriteAsync(bigPayload);
+            }, options);
+            await bigMw.Invoke(bigCtx);
+            Equal((long)bigPayload.Length, bigSink.Length, "大响应应切换直通并完整写出");
+            Check(bigSink.ToArray().AsSpan().IndexOfAnyExcept((byte)(round + 1)) < 0, "大响应内容不得被污染");
+
+            // 4) 异常路径丢弃半截前缀且抛错；之后的请求仍能正常工作
+            var errSink = new MemoryStream();
+            var errCtx = new DefaultHttpContext();
+            errCtx.Features.Set<IHttpResponseBodyFeature>(new StreamResponseBodyFeature(errSink));
+            errCtx.Request.Method = "GET";
+            var errMw = new RetryMiddleware(async c =>
+            {
+                c.Response.StatusCode = StatusCodes.Status200OK;
+                await c.Response.Body.WriteAsync(Encoding.UTF8.GetBytes("half"));
+                throw new IOException("reset");
+            }, options);
+            var threw = false;
+            try { await errMw.Invoke(errCtx); }
+            catch (IOException) { threw = true; }
+            Check(threw, "不可重试异常应向上抛出");
+            Equal(0L, errSink.Length, "异常路径不得把半截前缀写给客户端");
+
+            var afterSink = new MemoryStream();
+            var afterCtx = new DefaultHttpContext();
+            afterCtx.Features.Set<IHttpResponseBodyFeature>(new StreamResponseBodyFeature(afterSink));
+            afterCtx.Request.Method = "GET";
+            var afterMw = new RetryMiddleware(async c =>
+            {
+                c.Response.StatusCode = StatusCodes.Status200OK;
+                await c.Response.Body.WriteAsync(Encoding.UTF8.GetBytes("after-" + round));
+            }, options);
+            await afterMw.Invoke(afterCtx);
+            Equal("after-" + round, Encoding.UTF8.GetString(afterSink.ToArray()), "异常请求之后缓冲流应干净复位可复用");
+        }
+    }
+
+    private static async Task TestMetricsMiddlewareTiming()
+    {
+        var (metrics, _, _) = NewMetrics();
+        var middleware = new MetricsMiddleware(async _ => await Task.Delay(25),
+            new MetricsOptions { Enabled = true }, metrics);
+
+        var context = NewContext("/timing");
+        await middleware.Invoke(context);
+
+        var snapshot = metrics.GetSnapshot();
+        Equal(1L, snapshot.TotalRequests, "总请求数应 +1");
+        Equal(0L, snapshot.InFlight, "请求结束后并发计数应归零");
+        Equal(1L, snapshot.StatusCodes[200], "状态码应计入 200");
+        Check(snapshot.TotalDurationMs >= 15, "单调时间戳换算的耗时应反映真实请求时长: " + snapshot.TotalDurationMs);
+    }
+
+    private static async Task TestCorrelationIdGeneration()
+    {
+        var middleware = new CorrelationIdMiddleware(_ => Task.CompletedTask,
+            new CorrelationIdOptions { Enabled = true });
+
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        for (var i = 0; i < 200; i++)
+        {
+            var ctx = NewContext("/corr");
+            await middleware.Invoke(ctx);
+            var id = ctx.Response.Headers["X-Request-ID"].ToString();
+            Equal(32, id.Length, "生成的链路 ID 应为 32 位");
+            foreach (var ch in id)
+            {
+                Check((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f'),
+                    "生成 ID 只应包含小写十六进制字符: " + id);
+            }
+            Check(seen.Add(id), "链路 ID 在进程内不得重复");
+        }
+        Check(CorrelationContext.RequestId is null, "请求结束后必须清理 AsyncLocal 中的链路 ID");
+
+        var passthrough = NewContext("/corr");
+        passthrough.Request.Headers["X-Request-ID"] = "client-trace-123";
+        await middleware.Invoke(passthrough);
+        Equal("client-trace-123", passthrough.Response.Headers["X-Request-ID"].ToString(), "合法入站 ID 应原样透传");
+
+        var tooLong = NewContext("/corr");
+        tooLong.Request.Headers["X-Request-ID"] = new string('a', 200);
+        await middleware.Invoke(tooLong);
+        var regenerated = tooLong.Response.Headers["X-Request-ID"].ToString();
+        Check(regenerated.Length == 32 && regenerated.All(c => (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')),
+            "超长入站 ID 应被拒绝并重新生成 32 位十六进制");
+    }
+
+    private static Task TestCircuitBreakerFastPath()
+    {
+        var options = new CircuitBreakerOptions
+        {
+            Enabled = true,
+            FailureThreshold = 2,
+            OpenSeconds = 1,
+            HalfOpenMaxRequests = 1,
+            FailureStatusCodes = new[] { StatusCodes.Status503ServiceUnavailable }
+        };
+        var registry = new CircuitBreakerRegistry(options);
+        var breaker = registry.GetOrAdd("/api");
+
+        // Closed 快路径：放行且成功回执不改变状态
+        for (var i = 0; i < 1000; i++)
+        {
+            Check(breaker.AllowRequest(out var generation), "Closed 状态应放行");
+            Equal(0L, generation, "非半开探测不应带代编号");
+            breaker.RecordSuccess(generation);
+        }
+        Equal(CircuitBreakerState.Closed, breaker.State, "成功回执不应改变 Closed 状态");
+
+        // 阈值计数与清零语义不得被快路径绕过
+        breaker.RecordFailure(0);
+        Equal(CircuitBreakerState.Closed, breaker.State, "未达阈值仍应为 Closed");
+        breaker.RecordSuccess(0);
+        breaker.RecordFailure(0);
+        Equal(CircuitBreakerState.Closed, breaker.State, "成功回执应清零累计失败次数");
+        breaker.RecordFailure(0);
+        Equal(CircuitBreakerState.Open, breaker.State, "连续失败达阈值应打开");
+        Check(!breaker.AllowRequest(out _), "Open 状态应快速失败");
+
+        Check(ReferenceEquals(breaker, registry.GetOrAdd("/api")), "同一路径前缀应复用同一熔断器实例");
+        return Task.CompletedTask;
+    }
+
+    // ------------------------------------------------------------------ 热重载闸门
+
+    private static Task TestGatedReverseProxyConfiguration()
+    {
+        const string initial = """
+        {
+          "ReverseProxy": {
+            "Routes": { "api": { "ClusterId": "c1", "Match": { "Path": "/api/{**catch-all}" } } },
+            "Clusters": { "c1": { "Destinations": { "d1": { "Address": "http://127.0.0.1:5101" } } } }
+          }
+        }
+        """;
+        const string next = """
+        {
+          "ReverseProxy": {
+            "Routes": { "api2": { "ClusterId": "c2", "Match": { "Path": "/api2/{**catch-all}" } } },
+            "Clusters": { "c2": { "Destinations": { "d1": { "Address": "http://127.0.0.1:5102" } } } }
+          }
+        }
+        """;
+
+        var startup = new ConfigurationBuilder()
+            .AddJsonStream(new MemoryStream(Encoding.UTF8.GetBytes(initial)))
+            .Build();
+        var gated = new GatedReverseProxyConfiguration(startup);
+        Equal("c1", gated.Section["Routes:api:ClusterId"], "启动配置应复制到受保护副本");
+
+        var changes = 0;
+        using var subscription = ChangeToken.OnChange(
+            () => gated.Section.GetReloadToken(),
+            () => Interlocked.Increment(ref changes));
+
+        gated.ApplyJson(next);
+
+        Equal(1, Volatile.Read(ref changes), "ApplyJson 必须触发变更令牌让 YARP 重新加载");
+        Equal("c2", gated.Section["Routes:api2:ClusterId"], "新路由应生效");
+        Equal("http://127.0.0.1:5102", gated.Section["Clusters:c2:Destinations:d1:Address"], "新集群应生效");
+        Check(gated.Section["Routes:api:ClusterId"] is null, "旧路由必须被移除");
+        var routeKeys = gated.Section.GetSection("Routes").GetChildren().Select(c => c.Key).ToArray();
+        Check(routeKeys.Length == 1 && routeKeys[0] == "api2", "路由集合应只保留新路由");
+        Check(startup["ReverseProxy:Routes:api:ClusterId"] == "c1", "宿主原始配置不应被修改");
+        return Task.CompletedTask;
+    }
+
+    private static Task TestHotReloadGatesReverseProxy()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "gw-hotreload-test-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        var configPath = Path.Combine(root, "appsettings.json");
+
+        static string Config(int perMinute, string route, string cluster) => $$"""
+        {
+          "Gateway": { "RateLimit": { "PerMinute": {{perMinute}} } },
+          "ReverseProxy": {
+            "Routes": { "{{route}}": { "ClusterId": "{{cluster}}", "Match": { "Path": "/{{route}}/{**catch-all}" } } },
+            "Clusters": { "{{cluster}}": { "Destinations": { "d1": { "Address": "http://127.0.0.1:5101" } } } }
+          }
+        }
+        """;
+
+        var v1 = Config(100, "api", "c1");
+        var v2 = Config(200, "api2", "c2");
+        const string invalid = """
+        {
+          "Gateway": { "RateLimit": { "PerMinute": 300 } },
+          "ReverseProxy": {
+            "Routes": { "api3": { "ClusterId": "missing", "Match": { "Path": "/api3/{**catch-all}" } } },
+            "Clusters": { "c1": { "Destinations": { "d1": { "Address": "http://127.0.0.1:5101" } } } }
+          }
+        }
+        """;
+        File.WriteAllText(configPath, v1, new UTF8Encoding(false));
+
+        GatewayHotReload? reload = null;
+        try
+        {
+            var shared = new GatewayOptions();
+            var rate = new RateLimitState(new RateLimitOptions());
+            var ip = new IpFilterState(new IpFilterOptions());
+            var concurrency = new ConcurrencyLimitState(new ConcurrencyLimitOptions());
+            var circuits = new CircuitBreakerRegistry(new CircuitBreakerOptions());
+            var snapshots = new ConfigSnapshotStore(configPath, new ConfigAuditOptions { Enabled = false });
+
+            var startup = new ConfigurationBuilder()
+                .AddJsonStream(new MemoryStream(Encoding.UTF8.GetBytes(v1)))
+                .Build();
+            var gated = new GatedReverseProxyConfiguration(startup);
+            var applied = new List<string>();
+            reload = new GatewayHotReload(
+                configPath, shared, rate, ip, concurrency, circuits,
+                content =>
+                {
+                    var ok = ConfigValidator.Validate(configPath, validateTls: false, out var err, out _, content);
+                    return (ok, err);
+                },
+                snapshots, null,
+                content =>
+                {
+                    lock (applied) applied.Add(content);
+                    gated.ApplyJson(content);
+                });
+
+            Equal(100, shared.RateLimit.PerMinute, "启动配置应映射到共享选项");
+
+            // 合法变更：无论文件监听还是手动兜底触发，最终只应用一次。
+            File.WriteAllText(configPath, v2, new UTF8Encoding(false));
+            var deadline = DateTime.UtcNow.AddSeconds(4);
+            while (reload.ReloadCount < 1 && DateTime.UtcNow < deadline)
+            {
+                reload.Reload(out _);
+                Thread.Sleep(100);
+            }
+
+            Equal(1, reload.ReloadCount, "合法变更应恰好应用一次");
+            Check(reload.LastError is null, "合法变更不应留下错误");
+            string[] appliedAfterValid;
+            lock (applied) appliedAfterValid = applied.ToArray();
+            Equal(1, appliedAfterValid.Length, "合法变更应只回调一次 onApplied");
+            Equal(v2, appliedAfterValid[0], "onApplied 收到的必须是刚校验通过的同一份文本");
+            Equal("c2", gated.Section["Routes:api2:ClusterId"], "合法变更应更新 YARP 配置副本");
+            Check(gated.Section["Routes:api:ClusterId"] is null, "旧路由应被移除");
+            Equal(200, shared.RateLimit.PerMinute, "合法变更应更新治理选项");
+            Equal(200, rate.PerMinute, "限流状态应发布新配额");
+
+            // 非法变更（引用不存在的 cluster）：必须被闸门拦截且不触碰 YARP 配置。
+            File.WriteAllText(configPath, invalid, new UTF8Encoding(false));
+            deadline = DateTime.UtcNow.AddSeconds(4);
+            var blocked = false;
+            while (DateTime.UtcNow < deadline)
+            {
+                if ((reload.LastError ?? string.Empty).Contains("unknown ClusterId", StringComparison.OrdinalIgnoreCase))
+                {
+                    blocked = true;
+                    break;
+                }
+                var ok = reload.Reload(out var reloadError);
+                if (!ok && (reloadError ?? string.Empty).Contains("unknown ClusterId", StringComparison.OrdinalIgnoreCase))
+                {
+                    blocked = true;
+                    break;
+                }
+                Thread.Sleep(100);
+            }
+            Check(blocked, "非法 ReverseProxy 配置应被校验闸门拦截并记录错误");
+            Thread.Sleep(200);
+
+            Equal(1, reload.ReloadCount, "非法配置不得增加 reloadCount");
+            lock (applied) Equal(1, applied.Count, "非法配置不得触发 onApplied");
+            Equal("c2", gated.Section["Routes:api2:ClusterId"], "非法配置不得改动 YARP 配置副本");
+            Check(gated.Section["Routes:api3:ClusterId"] is null, "非法配置的新路由不得生效");
+            Equal(200, shared.RateLimit.PerMinute, "非法配置不得改动治理选项");
+
+            // 内容校验模式：磁盘已是非法文本，但显式传入旧合法文本时仍按传入内容校验。
+            Check(ConfigValidator.Validate(configPath, validateTls: false, out _, out _, v2),
+                "传入 content 时应校验传入文本，而不是重新读盘");
+            Check(!ConfigValidator.Validate(configPath, validateTls: false, out var diskError, out _),
+                "未传 content 时应校验磁盘内容并拦截非法配置");
+            Check((diskError ?? string.Empty).Contains("unknown ClusterId", StringComparison.OrdinalIgnoreCase),
+                "磁盘非法配置错误应指出未知 ClusterId");
+        }
+        finally
+        {
+            reload?.Dispose();
+            try { Directory.Delete(root, true); } catch { /* watcher 句柄释放延迟时忽略清理失败 */ }
+        }
+
+        return Task.CompletedTask;
+    }
+
     // ------------------------------------------------------------------ 小工具
+    /// <summary>测试用响应特性：记录 OnStarting 回调，由测试显式触发以模拟服务器发送响应头。</summary>
+    private sealed class TestResponseFeature : IHttpResponseFeature
+    {
+        private readonly List<(Func<object, Task> Callback, object State)> _onStarting = new();
+
+        public int StatusCode { get; set; } = StatusCodes.Status200OK;
+        public string? ReasonPhrase { get; set; }
+        public IHeaderDictionary Headers { get; set; } = new HeaderDictionary();
+        public Stream Body { get; set; } = new MemoryStream();
+        public bool HasStarted { get; set; }
+
+        public void OnStarting(Func<object, Task> callback, object state) => _onStarting.Add((callback, state));
+        public void OnCompleted(Func<object, Task> callback, object state) { }
+
+        public async Task TriggerOnStartingAsync()
+        {
+            var callbacks = _onStarting.ToArray();
+            _onStarting.Clear();
+            foreach (var (callback, state) in callbacks)
+            {
+                await callback(state);
+            }
+        }
+    }
+
     /// <summary>生成一张自签名证书（含私钥），用于证书解析测试，不写入系统证书存储。</summary>
     private static X509Certificate2 NewSelfSigned(String commonName, DateTimeOffset? notBefore = null, DateTimeOffset? notAfter = null)
     {
@@ -1844,6 +3003,189 @@ internal static class Program
         }
     }
 
+    private static async Task TestWafExemptPrefixAndWildcard()
+    {
+        // 默认 ExemptPaths 含 "/admin"：必须同时豁免 /admin 与其子路径（修复前精确匹配，/admin/status 会被检测）。
+        var (_, prefixCalls) = await RunWafAsync(
+            new WafOptions { Enabled = true, Mode = 2 }, "/admin/status?q=<script>x</script>");
+        Equal(1, prefixCalls, "/admin 规则应按前缀豁免 /admin/status");
+
+        var (_, bareCalls) = await RunWafAsync(
+            new WafOptions { Enabled = true, Mode = 2 }, "/admin2?q=<script>x</script>");
+        Equal(0, bareCalls, "前缀豁免不得误放行 /admin2");
+
+        // 通配符：* 与 ? 在字符串匹配阶段完成，不走正则构造。
+        var wildcardOptions = new WafOptions
+        {
+            Enabled = true, Mode = 2,
+            ExemptPaths = new[] { "/api/*/health" }
+        };
+        var (_, matchCalls) = await RunWafAsync(wildcardOptions, "/api/v1/health?q=<script>x</script>");
+        Equal(1, matchCalls, "* 通配符豁免应生效");
+        var (_, partialCalls) = await RunWafAsync(wildcardOptions, "/api/v1/healthz?q=<script>x</script>");
+        Equal(0, partialCalls, "* 通配符不得部分匹配放行");
+
+        var uaOptions = new WafOptions
+        {
+            Enabled = true, Mode = 2,
+            ExemptPaths = Array.Empty<string>(),
+            ExemptUserAgents = new[] { "probe-??" }
+        };
+        var (_, uaCalls) = await RunWafAsync(uaOptions, "/api?q=<script>x</script>", "probe-1a");
+        Equal(1, uaCalls, "? 通配符应匹配单字符");
+        var (_, uaMissCalls) = await RunWafAsync(uaOptions, "/api?q=<script>x</script>", "probe-1ab");
+        Equal(0, uaMissCalls, "? 通配符不得匹配多字符");
+    }
+
+    private static Task TestWafStrikeBucketEviction()
+    {
+        var options = new WafOptions
+        {
+            Enabled = true,
+            Mode = 3,
+            AutoBlockTimes = 2,
+            AutoBlockWindowSeconds = 1,
+            AutoBlockDurationSeconds = 1,
+            GlobalEscalateTimes = 1_000_000,
+            GlobalEscalateWindowSeconds = 60,
+            GlobalEscalateHoldSeconds = 1
+        };
+        var state = new WafState(options);
+
+        // 打满 10000 个分桶（AutoBlockTimes 很大时不会封禁，仅占位）。
+        for (var i = 0; i < 10000; i++)
+        {
+            var ip = new IPAddress(new byte[] { 10, (byte)(i >> 16), (byte)(i >> 8), (byte)i });
+            state.RecordAttack(ip);
+        }
+        // 等窗口过期（1 秒），再让新 IP 攻击；修复前桶满后直接 return，不再记录任何新 IP。
+        Thread.Sleep(1150);
+        var fresh = IPAddress.Parse("11.0.0.1");
+        Check(!state.RecordAttack(fresh), "新 IP 第一次攻击未达阈值不应立即拦截");
+        Check(state.RecordAttack(fresh), "回收过期桶后新 IP 第二次攻击应达阈值并封禁");
+        Check(state.IsBlocked(fresh), "新 IP 应进入自动封禁期");
+        return Task.CompletedTask;
+    }
+
+    private static async Task TestAspxBlockerSegmentsAndConfigChange()
+    {
+        var options = new SecurityOptions
+        {
+            Enabled = true,
+            BlockedExtensions = new[] { "aspx", ".php" }
+        };
+        var calls = 0;
+        var mw = new AspxBlockerMiddleware(_ => { calls++; return Task.CompletedTask; }, options);
+
+        foreach (var path in new[] { "/a.aspx", "/x.aspx/", "/x.aspx/foo", "/a.PHP/bar" })
+        {
+            var ctx = NewContext(path);
+            await mw.Invoke(ctx);
+            Equal(StatusCodes.Status403Forbidden, ctx.Response.StatusCode, "应拦截 " + path);
+        }
+        Equal(0, calls, "被拦截请求不得进入下游");
+
+        foreach (var path in new[] { "/api/orders", "/a.aspxx", "/styles/app.css" })
+        {
+            var ctx = NewContext(path);
+            await mw.Invoke(ctx);
+            Equal(StatusCodes.Status200OK, ctx.Response.StatusCode, "不应拦截 " + path);
+        }
+        Equal(3, calls, "未命中扩展名的请求应正常放行");
+
+        // 热重载替换配置数组后，规范化缓存重建。
+        options.BlockedExtensions = new[] { "jsp" };
+        var oldCtx = NewContext("/a.aspx/foo");
+        await mw.Invoke(oldCtx);
+        Equal(StatusCodes.Status200OK, oldCtx.Response.StatusCode, "移除 aspx 后旧规则不得残留");
+        var newCtx = NewContext("/b.jsp");
+        await mw.Invoke(newCtx);
+        Equal(StatusCodes.Status403Forbidden, newCtx.Response.StatusCode, "新扩展名规则应立即生效");
+    }
+
+    private static async Task TestIpFilterMiddlewareUsesAddressDirectly()
+    {
+        var state = new IpFilterState(new IpFilterOptions
+        {
+            Enabled = true,
+            Deny = new[] { "192.168.1.0/24" }
+        });
+        Check(state.IsBlocked(IPAddress.Parse("192.168.1.5")), "IPAddress 重载应命中黑名单");
+
+        var calls = 0;
+        var mw = new IpFilterMiddleware(_ => { calls++; return Task.CompletedTask; }, state);
+
+        var denied = NewContext("/x");
+        denied.Connection.RemoteIpAddress = IPAddress.Parse("192.168.1.5");
+        await mw.Invoke(denied);
+        Equal(StatusCodes.Status403Forbidden, denied.Response.StatusCode, "黑名单 IP 应被拦截");
+
+        var allowed = NewContext("/x");
+        allowed.Connection.RemoteIpAddress = IPAddress.Parse("10.0.0.1");
+        await mw.Invoke(allowed);
+        Equal(1, calls, "白名单外/未命中 IP 应放行到下游");
+    }
+
+    private static async Task TestGatewayLoggerErrorKeepsContextAndException()
+    {
+        var captured = new CapturingNewLifeLog();
+        try
+        {
+            NewLife.Log.XTrace.Log = captured;
+            var middleware = new CorrelationIdMiddleware(async _ =>
+            {
+                GatewayLogger.Error("请求处理失败", new InvalidOperationException("inner-boom"));
+                await Task.CompletedTask;
+            }, new CorrelationIdOptions { Enabled = true });
+            var ctx = NewContext("/x");
+            await middleware.Invoke(ctx);
+
+            var id = ctx.Response.Headers["X-Request-ID"].ToString();
+            Check(!string.IsNullOrEmpty(id), "应生成链路 ID");
+            var entry = captured.Entries.FirstOrDefault(e =>
+                e.Message is not null && e.Message.Contains("请求处理失败", StringComparison.Ordinal));
+            Check(entry.Message is not null, "Error 日志必须保留 message 上下文");
+            Check(entry.Message!.Contains("[req=" + id + "]", StringComparison.Ordinal),
+                "Error 日志必须带请求链路标签：" + entry.Message);
+            Check(entry.Message.Contains("inner-boom", StringComparison.Ordinal),
+                "Error 日志必须包含异常信息：" + entry.Message);
+            Equal(NewLife.Log.LogLevel.Error, entry.Level, "Error 日志必须落在 Error 级别");
+        }
+        finally
+        {
+            NewLife.Log.XTrace.Log = NewLife.Log.Logger.Null;
+        }
+    }
+
+    private static async Task TestSecurityHeadersOnStarting()
+    {
+        var feature = new TestResponseFeature();
+        var context = new DefaultHttpContext();
+        context.Features.Set<IHttpResponseFeature>(feature);
+        context.Response.Body = feature.Body;
+
+        var mw = new SecurityHeadersMiddleware(async c =>
+        {
+            // 上游（YARP/后端）设置的响应头；OnStarting 时已存在才判断"不覆盖"。
+            c.Response.Headers["X-Frame-Options"] = "DENY";
+            c.Response.Headers["Referrer-Policy"] = "no-referrer";
+            await feature.TriggerOnStartingAsync();
+            feature.HasStarted = true;
+        }, new SecurityHeadersOptions
+        {
+            Enabled = true,
+            ContentSecurityPolicy = "default-src 'self'"
+        });
+
+        await mw.Invoke(context);
+
+        Equal("DENY", feature.Headers["X-Frame-Options"].ToString(), "上游同名头不得被覆盖");
+        Equal("no-referrer", feature.Headers["Referrer-Policy"].ToString(), "上游 Referrer-Policy 不得被覆盖");
+        Equal("nosniff", feature.Headers["X-Content-Type-Options"].ToString(), "未设置的安全头应补上");
+        Equal("default-src 'self'", feature.Headers["Content-Security-Policy"].ToString(), "CSP 应补上");
+        Equal("none", feature.Headers["X-Permitted-Cross-Domain-Policies"].ToString(), "X-Permitted 应补上");
+    }
+
     private static Task TestConfigSnapshotStore()
     {
         var root = Path.Combine(Path.GetTempPath(), "gw-snap-test-" + Guid.NewGuid().ToString("N"));
@@ -1889,13 +3231,15 @@ internal static class Program
             Check(!store.TryReadSnapshot(latest.Id, out _, out var err) && err!.Contains("SHA"),
                 "内容被篡改的快照必须被 SHA 校验拒绝");
 
-            // 5) 容量硬上限：连续提交后快照数不得超过 MaxSnapshots
-            for (var i = 0; i < 8; i++)
+            // 5) 容量硬上限：连续提交后快照数不得超过 MaxSnapshots；
+            //    审计跨过整理阈值（keep + 批量余量）后仍按逻辑上限返回，且无临时文件残留。
+            for (var i = 0; i < 30; i++)
             {
                 store.RecordChange(v1 + i, "file-watch", "unit-test");
             }
             Check(store.ListSnapshots().Count <= 3, "快照数量必须受 MaxSnapshots 硬上限约束");
             Check(store.ReadAudit(200).Count <= 20, "审计行数必须受 MaxAuditEntries 硬上限约束");
+            Check(!System.IO.Directory.EnumerateFiles(root, "audit.jsonl.tmp-*").Any(), "审计整理临时文件应清理");
 
             // 6) 路径穿越防护
             Check(!store.TryReadSnapshot("../appsettings.json", out _, out _),

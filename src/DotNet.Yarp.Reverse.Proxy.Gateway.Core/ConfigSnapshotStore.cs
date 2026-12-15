@@ -66,12 +66,15 @@ public sealed class ConfigSnapshotStore
         DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull
     };
 
+    private static readonly UTF8Encoding Utf8NoBom = new(false);
+
     private readonly object _gate = new();
     private readonly string _configPath;
     private readonly ConfigAuditOptions _options;
     private readonly string _directory;
     private string _currentContent = "";
     private string _currentSha = "";
+    private int _auditLineCount = -1;
 
     public string Directory => _directory;
     public bool Enabled => _options.Enabled;
@@ -253,7 +256,8 @@ public sealed class ConfigSnapshotStore
     public IReadOnlyList<ConfigAuditEntry> ReadAudit(int take)
     {
         if (!_options.Enabled) return Array.Empty<ConfigAuditEntry>();
-        var limit = Math.Clamp(take, 1, 200);
+        var keep = Math.Max(1, _options.MaxAuditEntries);
+        var limit = Math.Clamp(take, 1, Math.Min(200, keep));
         lock (_gate)
         {
             try
@@ -328,6 +332,10 @@ public sealed class ConfigSnapshotStore
         return id;
     }
 
+    /// <summary>
+    /// 审计追加：直接追加一行（O(1)），仅在超过 MaxAuditEntries 时做一次原子整理。
+    /// 旧实现每次都把整个 audit.jsonl 读进内存再全量重写，O(n²) I/O 且崩溃时可能丢全部审计。
+    /// </summary>
     private void AppendAudit(ConfigAuditEntry entry)
     {
         try
@@ -335,12 +343,54 @@ public sealed class ConfigSnapshotStore
             System.IO.Directory.CreateDirectory(_directory);
             var path = Path.Combine(_directory, AuditFileName);
             var line = JsonSerializer.Serialize(entry, AuditJsonOptions);
-            var lines = new List<string>();
-            if (File.Exists(path)) lines.AddRange(File.ReadLines(path));
-            lines.Add(line);
             var keep = Math.Max(1, _options.MaxAuditEntries);
-            if (lines.Count > keep) lines = lines.Skip(lines.Count - keep).ToList();
-            File.WriteAllLines(path, lines, new UTF8Encoding(false));
+
+            if (_auditLineCount < 0)
+            {
+                _auditLineCount = 0;
+                if (File.Exists(path))
+                {
+                    foreach (var existing in File.ReadLines(path))
+                    {
+                        if (!string.IsNullOrWhiteSpace(existing)) _auditLineCount++;
+                    }
+                }
+            }
+
+            using (var fs = new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.Read))
+            using (var writer = new StreamWriter(fs, Utf8NoBom))
+            {
+                writer.WriteLine(line);
+            }
+            _auditLineCount++;
+
+            // 逻辑上限由 ReadAudit 保证；物理文件允许少量余量（批量整理，避免到上限后每追加一行就全量重写）。
+            var compactAt = keep + Math.Max(8, keep / 4);
+            if (_auditLineCount > compactAt)
+            {
+                var lines = new List<string>(_auditLineCount);
+                foreach (var existing in File.ReadLines(path))
+                {
+                    if (!string.IsNullOrWhiteSpace(existing)) lines.Add(existing);
+                }
+                var skip = lines.Count - keep;
+                var tail = skip > 0 ? lines.Skip(skip) : lines;
+                var temp = path + ".tmp-" + Guid.NewGuid().ToString("N");
+                try
+                {
+                    using (var fs = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                    using (var writer = new StreamWriter(fs, Utf8NoBom))
+                    {
+                        foreach (var item in tail) writer.WriteLine(item);
+                    }
+                    File.Move(temp, path, overwrite: true);
+                }
+                finally
+                {
+                    try { if (File.Exists(temp)) File.Delete(temp); } catch { /* 清理失败不影响审计 */ }
+                }
+                _auditLineCount = keep;
+            }
         }
         catch (Exception ex)
         {

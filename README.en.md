@@ -404,7 +404,7 @@ Example:
 }
 ```
 
-> Edits to the `ReverseProxy` node are hot-reloaded by YARP without a restart.
+> Edits to the `ReverseProxy` node are hot-reloaded without a restart, but just like the `Gateway` section they must pass the configuration validation gate (invalid routes/clusters keep the old configuration).
 >
 > Session affinity (sticky): native YARP `SessionAffinity`, enabled per cluster (Cookie policy) —
 > the same client keeps hitting the same backend node (equiv nginx plus `sticky` / open-source `ip_hash`).
@@ -432,19 +432,20 @@ Example:
 | `RateLimit:PerIp` | `true` | Per-client-IP buckets (equiv nginx limit_req keyed by remote_addr) |
 | `RateLimit:MaxIpBuckets` | `10000` | Max IP buckets; falls back to the global bucket when exceeded |
 | `RateLimit:BucketIdleMinutes` | `30` | Idle IP-bucket eviction (minutes) |
-| `Cors:AllowedOrigins` | `[]` (allow all) | Allowed origins; non-empty restricts to the list |
+| `Cors:AllowedOrigins` | `[]` (allow all) | Allowed origins; non-empty restricts to the list (non-matching requests get no CORS headers, never `null`); responses carry `Vary: Origin` |
 | `Cors:AllowedMethods` | `GET,POST,PUT,DELETE,OPTIONS` | Allowed methods |
 | `Cors:AllowedHeaders` | `Content-Type,Authorization,X-Api-Key` | Allowed request headers |
 | `Auth:Required` | `false` | Enable `X-Api-Key` validation (`401` on failure) |
 | `Auth:Keys` | `["demo-key-1"]` | Valid keys (use a secret store in prod, don't hardcode) |
 | `Auth:Jwt:Enabled` | `false` | Enable JWT Bearer validation (`401` on failure) |
-| `Auth:Jwt:Secret` | `""` | HS256 symmetric key (UTF-8 or Base64) |
-| `Auth:Jwt:PublicKeyPem` | `""` | RS256 public key PEM (or raw Base64 SPKI) |
+| `Auth:Jwt:Secret` | `""` | HS256 symmetric key (encoding controlled by `SecretEncoding`) |
+| `Auth:Jwt:SecretEncoding` | `auto` | Key encoding: `auto` (Base64 only with `=`/`+`/`/`, else UTF-8) / `utf8` / `base64`; set explicitly in production |
+| `Auth:Jwt:PublicKeyPem` | `""` | RS256 public key PEM (or raw Base64 SPKI); parsed once and cached, rebuilt automatically on hot reload |
 | `Auth:Jwt:Issuer` / `Audience` | `""` | Validate `iss` / `aud` claims when set |
 | `Auth:Jwt:ClockSkewSeconds` | `60` | Clock skew tolerance (seconds) |
 | `Auth:Jwt:RequireExpiry` | `true` | Require the `exp` claim |
 | `Auth:Jwt:ClaimsHeader` | `X-Jwt-Sub` | Header used to forward `sub` to the backend |
-| `Cache:Enabled` | `true` | Enable response cache (GET/HEAD 200; skips Authorization/Cookie requests) |
+| `Cache:Enabled` | `false` | Enable response cache (GET/HEAD 200; skips Authorization/Cookie/Range/Upgrade requests; skips `no-store`/`private`/`no-cache`, `Set-Cookie`, or known >8 MB responses; off by default, opt in per site) |
 | `Cache:DefaultTtlSeconds` | `30` | Default cache TTL (seconds); prefers response Cache-Control max-age |
 | `Cache:MaxCacheEntries` | `10000` | Max cache entries (growth guard) |
 | `Security:Enabled` | `true` | Enable extension blacklist block |
@@ -509,6 +510,7 @@ Example:
 | `Logging:EventLog:MinLevel` | `Warning` | Minimum level written to the event log; silently ignored on non-Windows |
 | `LocationRewrite:Enabled` | `true` | Rewrite redirect Location |
 | `LocationRewrite:UseRequestHostAsPublic` | `true` | Replace backend absolute Location with request `scheme://host` (equiv `proxy_redirect default`) |
+| `LocationRewrite:RestrictToInternalOrigins` | `true` | Only rewrite absolute Locations whose host is internal/loopback/single-label or matches the request host; external redirects (e.g. OAuth) are left untouched. Set `false` to restore rewriting every absolute Location |
 | `LocationRewrite:Rules` | `[]` | Explicit prefix rewrite rules (Match → Replace) |
 | `ProxyLogging:Enabled` | `true` | Log proxy detail. **Governed by `LogLevel` in `Config/Core.config`**: a level above `Information` (e.g. `Warn`) makes it a zero-cost no-op (no string building, no disk writes) |
 | `ProxyLogging:MaxBodyBytes` | `65536` | Max body read size (bytes); larger bodies are truncated |
@@ -544,7 +546,7 @@ Example:
 | `Compression:EnableForHttps` | `true` | Also compress over HTTPS (the framework defaults to `false`; `true` here for consistent behaviour) |
 | `Logging:File:Enabled` | `true` | Write logs to the `LogPath` from `Config/Core.config` (default `Log/`). Turning it off leaves only the console provider — i.e. no log at all under a Windows service |
 
-**Runtime robustness**: the loopback addresses `127.0.0.1` and `::1` are trusted for `X-Forwarded-*`, so IP filtering and per-IP rate limiting see the real client behind IIS ANCM. Unhandled exceptions are logged and returned as JSON 500 (an already-started response is left untouched). ResponseCache skips full buffering for known responses above 8 MB; cache metadata and body share one entry, and expired entries are reclaimed when the cache is full. **Retry buffers only a ≤64 KB prefix and only for retryable status codes** (200 responses pass through with zero copies), so SSE, large downloads and chunked push stay streaming.
+**Runtime robustness**: the loopback addresses `127.0.0.1` and `::1` are trusted for `X-Forwarded-*`, so IP filtering and per-IP rate limiting see the real client behind IIS ANCM. Unhandled exceptions are logged and returned as JSON 500 (an already-started response is left untouched). ResponseCache honors response cache policy (`no-store`/`private`/`no-cache`, `Set-Cookie` and `max-age=0` are not cached), captures not even a prefix for known responses above 8 MB, and stops capture/releases the buffer once the limit is exceeded; cache metadata and body share one entry, and expired entries are reclaimed when the cache is full. **Retry buffers only a ≤64 KB prefix and only for retryable status codes** (200 responses pass through with zero copies), so SSE, large downloads and chunked push stay streaming.
 
 **Logging (two config files, one level)** — gateway logs (middleware / access log / proxy log) and framework logs (YARP / Kestrel) share **one** `ILoggerFactory` pipeline: at startup `XTrace.Log` is replaced by an adapter (`GatewayLogging`), so both sides use the same providers, format and exception stacks. Only the level source differs:
 
@@ -607,9 +609,9 @@ Edit and save `appsettings.json` and **all `Gateway` governance settings take ef
 | In-place mapping | `ConfigHelper.MapTo` writes new values into the already-injected Options singletons (including nested objects and arrays); middleware holding the references sees new values with zero code changes |
 | Atomic publish | Components with derived state (rate limit / IP filter / concurrency / circuit breaker) receive **immutable config snapshots** published via a single `Volatile.Write`; request threads take one `Volatile.Read`, so "new switch + old rules" combinations cannot occur |
 | Derived-state rebuild | Rate-limit token bucket and IP CIDR rules are rebuilt via `ApplyOptions` in the `Changed` callback; the concurrency cap only swaps the config reference and **does not reset the in-flight counter** (avoids momentarily relaxing the cap during reload); the circuit-breaker registry receives the new config while keeping current breaker states |
-| Validation gate | Before applying, the same `ConfigValidator` as `--test-config` runs (including YARP cluster/transform validation). A SHA-256 fingerprint is compared before and after validation — if the file changed meanwhile, that attempt is discarded; an identical fingerprint is applied only once, so watcher and polling callbacks cannot double-clear token buckets. Invalid config is rejected and the old config is kept |
+| Validation gate | The same `ConfigValidator` as `--test-config` runs first (including YARP cluster/transform validation); only after it passes is the new content loaded into the in-memory configuration tree and applied. The config text is read once and the same content is used for validation, `onApplied` and snapshot archiving; a SHA-256 re-check after loading verifies the file was not rewritten concurrently. An identical fingerprint is applied only once, so watcher and polling callbacks cannot double-clear token buckets. Invalid config is rejected and the old config is kept |
 
-- **Routes / clusters** (`ReverseProxy`) keep using YARP's `IConfiguration` reloadOnChange — behavior unchanged.
+- **Routes / clusters** (`ReverseProxy`) do not follow `builder.Configuration` reloadOnChange; they are protected by the same gate: only after validation passes is YARP's configuration source atomically replaced and the route reload triggered, so invalid routes/clusters cannot bypass validation.
 - **Manual fallback**: `POST /admin/reload` (requires `Admin:ReloadEnabled=true`, real loopback source only) forces a disk reload through the same validation gate. The localhost check uses the original connection IP saved before `UseForwardedHeaders`, so a forged `X-Forwarded-For` cannot bypass it.
 - **Observability**: `GET /admin/status` returns a `hotReload` node with `reloadCount` / `lastReloadAt` / `lastAttemptAt` / `lastError`.
 - **Note**: atomic file replacement (e.g. `sed -i`, "delete-then-write" tools) breaks the watcher handle; in that case the ~40s polling fallback applies. Normal editor saves (in-place writes) take effect in ≤1s.
@@ -717,7 +719,8 @@ When enabled, emits standard combined format so existing GoAccess / ELK dashboar
 ```
 
 - Mounted outside compression, so `$body_bytes_sent` counts bytes actually sent to the client; upgrade requests (WebSocket/gRPC) count as 0.
-- Rotates by `MaxFileBytes` size, keeping `RetainedFiles` copies; default path is `logs/access.log` under the publish directory.
+- `remote_addr` comes from `Connection.RemoteIpAddress` (restored by `UseForwardedHeaders` from trusted proxies), never from the raw `X-Forwarded-For` header, so clients cannot spoof it.
+- Rotates by `MaxFileBytes` size, keeping `RetainedFiles` copies; default path is `logs/access.log` under the publish directory; writes flush in 64KB batches (no per-line disk I/O under lock).
 - Complements `ProxyLogging` (details/body logs): this one feeds general log analysis, the other feeds troubleshooting; both can be enabled together.
 - Toggle / format / ignore codes take effect via the 8.3 hot reload; **changing `Path` requires a restart** to rebuild the writer.
 

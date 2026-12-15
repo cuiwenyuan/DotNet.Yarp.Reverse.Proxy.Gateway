@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.IO.Compression;
 using System.IO.Pipelines;
 using Microsoft.AspNetCore.Http;
@@ -106,6 +107,11 @@ public sealed class ThresholdResponseCompressionMiddleware
     {
         if (acceptEncoding.Count == 0) return false;
 
+        var hasExplicitGzip = false;
+        var gzipQuality = 0.0;
+        var hasWildcard = false;
+        var wildcardQuality = 0.0;
+
         foreach (var raw in acceptEncoding)
         {
             if (string.IsNullOrEmpty(raw)) continue;
@@ -117,30 +123,42 @@ public sealed class ThresholdResponseCompressionMiddleware
 
                 var semicolon = token.IndexOf(';');
                 var coding = semicolon < 0 ? token : token[..semicolon].Trim();
-                var isGzip = coding.Equals(GzipCodingName.AsSpan(), StringComparison.OrdinalIgnoreCase)
-                             || coding.Equals("*".AsSpan(), StringComparison.OrdinalIgnoreCase);
-                if (!isGzip) continue;
+                var quality = semicolon < 0 ? 1.0 : ParseQuality(token[(semicolon + 1)..]);
 
-                if (semicolon >= 0 && HasZeroQuality(token[(semicolon + 1)..]))
+                if (coding.Equals(GzipCodingName.AsSpan(), StringComparison.OrdinalIgnoreCase))
                 {
-                    continue; // gzip;q=0 表示客户端明确不要 gzip
+                    hasExplicitGzip = true;
+                    gzipQuality = quality;
                 }
-                return true;
+                else if (coding.Equals("*".AsSpan(), StringComparison.OrdinalIgnoreCase))
+                {
+                    hasWildcard = true;
+                    wildcardQuality = quality;
+                }
             }
         }
-        return false;
+
+        // 显式 gzip（含 q=0）优先于通配符：RFC 9110 中 `gzip;q=0, *` 仍表示客户端拒绝 gzip，
+        // 不能被后面的 `*` 覆盖。只有未显式提及 gzip 时才看通配符的 q 值。
+        if (hasExplicitGzip) return gzipQuality > 0;
+        return hasWildcard && wildcardQuality > 0;
     }
 
-    private static bool HasZeroQuality(ReadOnlySpan<char> parameters)
+    private static double ParseQuality(ReadOnlySpan<char> parameters)
     {
         foreach (var param in parameters.ToString().Split(';'))
         {
             var item = param.AsSpan().Trim();
             if (item.Length < 2) continue;
             if (!item.StartsWith("q=".AsSpan(), StringComparison.OrdinalIgnoreCase)) continue;
-            return double.TryParse(item[2..], out var q) && q <= 0;
+            if (double.TryParse(item[2..], NumberStyles.Float, CultureInfo.InvariantCulture, out var q)
+                && q >= 0 && q <= 1)
+            {
+                return q;
+            }
+            return 1.0;
         }
-        return false;
+        return 1.0;
     }
 }
 
@@ -190,14 +208,19 @@ internal sealed class CompressionBody : Stream, IHttpResponseBodyFeature
 
     public async Task StartAsync(CancellationToken cancellationToken = default)
     {
-        // 头一旦发出就改不了 Content-Encoding，因此这里必须把决定定下来。
+        // 头一旦发出就改不了 Content-Encoding，因此这里必须把决定定下来：
         // 有 Content-Length 时按长度判定（最常见路径：静态文件、JSON API、YARP 代理响应）；
-        // 没有长度时保守地按框架原语义压缩（宁可多压一点，也不能把 chunked 流的头锁成不压缩）。
+        // 没有长度且缓冲仍不足阈值时，头马上就要发出，只能按"不压缩"锁定并先刷出已缓冲前缀，
+        // 不能把 chunked 小响应硬压成 gzip（那正是本中间件存在的意义）。
         var decision = EnsureDecided(force: true);
         if (decision == Decision.Compress)
         {
             EnsureGzip();
             await DrainBufferAsync();
+        }
+        else if (decision == Decision.PassThrough)
+        {
+            await FlushBufferToInnerAsync(cancellationToken);
         }
         await _inner.StartAsync(cancellationToken);
     }
@@ -243,6 +266,7 @@ internal sealed class CompressionBody : Stream, IHttpResponseBodyFeature
             // 而此刻一旦发头就再也不能加 Content-Encoding，所以只能锁定为透传。
             // 影响面很小：可压缩 MIME + 未知长度 + 单次输出不足阈值，才会走到这里。
             await SwitchToPassThroughAsync(cancellationToken);
+            await _inner.Stream.FlushAsync(cancellationToken);
             return;
         }
 
@@ -325,9 +349,16 @@ internal sealed class CompressionBody : Stream, IHttpResponseBodyFeature
         }
 
         var buffered = _buffer?.Length ?? 0;
-        if (buffered >= _minimumBytes || force)
+        if (buffered >= _minimumBytes)
         {
             _decision = Decision.Compress;
+            return _decision;
+        }
+
+        if (force)
+        {
+            // 头即将发出而缓冲仍不足阈值：锁定透传，已缓冲前缀由调用方刷出。
+            _decision = Decision.PassThrough;
             return _decision;
         }
 
@@ -408,16 +439,19 @@ internal sealed class CompressionBody : Stream, IHttpResponseBodyFeature
         headers["Vary"] = vary + ", Accept-Encoding";
     }
 
+    /// <summary>把阈值判定阶段攒下的原始字节异步透传到下游（仅一次）。</summary>
+    private async Task FlushBufferToInnerAsync(CancellationToken cancellationToken)
+    {
+        if (_buffer is not { Length: > 0 }) return;
+        _buffer.Position = 0;
+        await _buffer.CopyToAsync(_inner.Stream, cancellationToken);
+        _buffer.SetLength(0);
+    }
+
     private async Task SwitchToPassThroughAsync(CancellationToken cancellationToken)
     {
         _decision = Decision.PassThrough;
-
-        if (_buffer is { Length: > 0 })
-        {
-            _buffer.Position = 0;
-            await _buffer.CopyToAsync(_inner.Stream, cancellationToken);
-            _buffer.SetLength(0);
-        }
+        await FlushBufferToInnerAsync(cancellationToken);
     }
 
     /// <summary>收尾：把 gzip 尾帧写出去（或把缓冲的字节原样吐出去）。由中间件在管线返回后调用。</summary>

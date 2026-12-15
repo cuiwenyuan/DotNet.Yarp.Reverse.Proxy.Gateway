@@ -51,8 +51,10 @@ public sealed class NginxAccessLogWriter : IDisposable
     private readonly NginxAccessLogOptions _options;
     private readonly object _gate = new();
     private readonly string _fullPath;
+    private readonly int _newLineBytes = Encoding.UTF8.GetByteCount(Environment.NewLine);
     private StreamWriter? _writer;
     private long _currentBytes;
+    private long _unflushedBytes;
 
     public NginxAccessLogWriter(NginxAccessLogOptions options)
     {
@@ -63,9 +65,12 @@ public sealed class NginxAccessLogWriter : IDisposable
             : System.IO.Path.Combine(AppContext.BaseDirectory, path);
     }
 
-    /// <summary>追加一行日志；达到阈值时轮转文件。写入异常不会中断请求。</summary>
+    /// <summary>追加一行日志；达到刷新阈值时批量 flush，达到轮转阈值时轮转。写入异常不会中断请求。</summary>
     public void WriteLine(string line)
     {
+        // UTF-8 字节数在锁外计算，锁内只做写入与计数，减少高 QPS 下的锁持有时间。
+        var lineBytes = Encoding.UTF8.GetByteCount(line) + _newLineBytes;
+
         lock (_gate)
         {
             try
@@ -73,10 +78,15 @@ public sealed class NginxAccessLogWriter : IDisposable
                 EnsureWriter();
                 if (_writer is null) return;
                 _writer.WriteLine(line);
-                _currentBytes += Encoding.UTF8.GetByteCount(line) + Environment.NewLine.Length;
-                if (_currentBytes >= FlushThresholdBytes)
+                _currentBytes += lineBytes;
+                _unflushedBytes += lineBytes;
+
+                // _unflushedBytes 只统计上次 Flush 之后的增量：旧实现拿文件累计字节判断，
+                // 超过 64KB 后每一行都会 Flush（锁内磁盘 I/O），高 QPS 下等于每请求一次同步刷盘。
+                if (_unflushedBytes >= FlushThresholdBytes)
                 {
                     _writer.Flush();
+                    _unflushedBytes = 0;
                 }
                 if (_options.MaxFileBytes > 0 && _currentBytes >= _options.MaxFileBytes)
                     Rotate();
@@ -99,6 +109,7 @@ public sealed class NginxAccessLogWriter : IDisposable
         };
         var fi = new FileInfo(_fullPath);
         _currentBytes = fi.Exists ? fi.Length : 0;
+        _unflushedBytes = 0;
     }
 
     private void Rotate()
@@ -106,6 +117,7 @@ public sealed class NginxAccessLogWriter : IDisposable
         _writer?.Dispose();
         _writer = null;
         _currentBytes = 0;
+        _unflushedBytes = 0;
         var keep = Math.Max(0, _options.RetainedFiles);
         if (keep == 0)
         {
@@ -140,6 +152,7 @@ public sealed class NginxAccessLogWriter : IDisposable
             _writer?.Flush();
             _writer?.Dispose();
             _writer = null;
+            _unflushedBytes = 0;
         }
     }
 }
@@ -148,7 +161,7 @@ public sealed class NginxAccessLogWriter : IDisposable
 /// nginx 兼容访问日志中间件。输出 combined/common 格式：
 ///   $remote_addr - $remote_user [$time_local] "$request" $status $body_bytes_sent "$http_referer" "$http_user_agent"
 /// 字段说明：
-///   - remote_addr 取 X-Forwarded-For 还原后的客户端 IP（UseForwardedHeaders 需在其之前挂载）；
+///   - remote_addr 取 Connection.RemoteIpAddress（UseForwardedHeaders 还原后的客户端 IP，需在其之后挂载）；
 ///   - request 为 "METHOD path?query HTTP/x.y"；
 ///   - body_bytes_sent 通过接管响应流计数，兼容分块传输；
 ///   - 升级请求（WebSocket/gRPC）不接管响应体，字节数记为 0。
@@ -242,11 +255,9 @@ public class NginxAccessLogMiddleware
 
     private static string ResolveClientIp(HttpContext context)
     {
-        if (context.Request.Headers.TryGetValue("X-Forwarded-For", out var xff))
-        {
-            var first = xff.ToString().Split(',')[0].Trim();
-            if (first.Length > 0) return first;
-        }
+        // 只读 Connection.RemoteIpAddress：挂在 UseForwardedHeaders 之后，
+        // 受信任代理（默认仅回环）转发的 X-Forwarded-For 已被框架按信任链还原并剥离。
+        // 绝不直接读原始 X-Forwarded-For——不可信来源自带的头可任意伪造日志里的 remote_addr。
         return context.Connection.RemoteIpAddress?.ToString() ?? "-";
     }
 
