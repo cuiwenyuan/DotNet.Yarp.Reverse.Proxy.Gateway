@@ -317,6 +317,7 @@ DotNet.Yarp.Reverse.Proxy.Gateway/   # Repo root (local work dir may be named Do
 │   ├── benchmark.ps1                     # Three-scenario baseline (direct vs via gateway)
 │   ├── bench.appsettings.json            # Benchmark config (rate limit open, cache off)
 │   ├── ab-benchmark.ps1                  # Interleaved A/B: alternates two builds to kill single-run noise
+│   ├── feature-ab.ps1                    # Feature-path A/B: cache/JWT/WAF/access-log on, old vs new builds
 │   ├── soak.ps1                          # Soak test: samples memory/handles/bucket eviction
 │   ├── tls-benchmark.ps1                 # TLS / HTTP2 benchmark: self-signed cert, dual endpoints, CPU too
 │   ├── ws-benchmark.ps1                  # WebSocket benchmark: round-trip latency, handshake rate, per-connection memory

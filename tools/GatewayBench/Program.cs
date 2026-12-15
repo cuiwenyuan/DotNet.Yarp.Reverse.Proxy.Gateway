@@ -3,6 +3,7 @@ using System.Globalization;
 using System.Net;
 using System.Net.Http;
 using System.Net.Security;
+using System.Security.Cryptography;
 using System.Net.WebSockets;
 using System.Text;
 using System.Text.Json;
@@ -29,6 +30,19 @@ using System.Text.Json;
 
 var options = BenchOptions.Parse(args);
 if (options is null) return 1;
+
+// 基准辅助：生成一次性 RSA 密钥对（供 JWT RS256 功能路径 A/B 使用），写完文件即退出。
+if (!string.IsNullOrEmpty(options.GenerateRsaKeyPairPath))
+{
+    BenchJwt.GenerateRsaKeyPair(options.GenerateRsaKeyPairPath);
+    return 0;
+}
+
+// 带 --jwt-secret / --jwt-rs256-key 时预先签一个远未过期的 Bearer token，所有请求复用。
+if (!string.IsNullOrEmpty(options.JwtSecret) || !string.IsNullOrEmpty(options.JwtRs256KeyPath))
+{
+    options.AuthorizationHeader = BenchJwt.CreateBearer(options);
+}
 
 // 连接数默认为并发数：HTTP/1.1 下这就是"每个 worker 一条 keep-alive 连接"。
 // HTTP/2 下可以把它压到 1，去测"单连接多路复用"——那才是 h2 该被比较的形状。
@@ -148,6 +162,10 @@ static async Task<WorkerResult> RunRequestWorkerAsync(HttpClient client, BenchOp
                 request.VersionPolicy = HttpVersionPolicy.RequestVersionExact;
             }
             if (options.AcceptGzip) request.Headers.TryAddWithoutValidation("Accept-Encoding", "gzip");
+            if (options.AuthorizationHeader is not null)
+            {
+                request.Headers.TryAddWithoutValidation("Authorization", options.AuthorizationHeader);
+            }
             if (options.XffPool > 0)
             {
                 var id = (n % options.XffPool) + options.XffBase;
@@ -405,6 +423,17 @@ internal sealed class BenchOptions
     /// <summary>grpc 模式每次 RPC 的消息条数（双向流=客户端发几条，服务端流=要几条回包）。</summary>
     public Int32 GrpcCount { get; private set; } = 10;
 
+    /// <summary>HS256 共享密钥；指定后为每个请求带 Authorization: Bearer &lt;signed-jwt&gt;。</summary>
+    public String? JwtSecret { get; private set; }
+    /// <summary>RS256 私钥 PEM 文件路径；指定后为每个请求带 Authorization: Bearer &lt;signed-jwt&gt;。</summary>
+    public String? JwtRs256KeyPath { get; private set; }
+    /// <summary>JWT sub 声明，默认 bench。</summary>
+    public String JwtSubject { get; private set; } = "bench";
+    /// <summary>生成 RSA 密钥对的前缀（写 &lt;prefix&gt;.key 与 &lt;prefix&gt;.pub）后退出，不跑压测。</summary>
+    public String? GenerateRsaKeyPairPath { get; private set; }
+    /// <summary>由 JWT 参数生成的 Authorization 头值，由 Program 入口填充。</summary>
+    public String? AuthorizationHeader { get; set; }
+
     public static BenchOptions? Parse(String[] args)
     {
         var options = new BenchOptions();
@@ -434,6 +463,10 @@ internal sealed class BenchOptions
                 case "--grpc-call" when value is not null: options.GrpcCall = value.ToLowerInvariant(); i++; break;
                 case "--grpc-size" when value is not null: options.GrpcSize = Math.Clamp(Int32.Parse(value), 1, 1024 * 1024); i++; break;
                 case "--grpc-count" when value is not null: options.GrpcCount = Math.Clamp(Int32.Parse(value), 1, 1000); i++; break;
+                case "--jwt-secret" when value is not null: options.JwtSecret = value; i++; break;
+                case "--jwt-rs256-key" when value is not null: options.JwtRs256KeyPath = value; i++; break;
+                case "--jwt-sub" when value is not null: options.JwtSubject = value; i++; break;
+                case "--gen-rsa-keypair" when value is not null: options.GenerateRsaKeyPairPath = value; i++; break;
                 case "-h":
                 case "--help":
                     PrintHelp();
@@ -444,6 +477,11 @@ internal sealed class BenchOptions
             }
         }
 
+        if (options.JwtSecret is not null && options.JwtRs256KeyPath is not null)
+        {
+            Console.Error.WriteLine("--jwt-secret 与 --jwt-rs256-key 只能二选一。");
+            return null;
+        }
         if (options.Mode is not ("json" or "file" or "sse" or "ws" or "grpc"))
         {
             Console.Error.WriteLine($"--mode 只能是 json / file / sse / ws / grpc，收到：{options.Mode}");
@@ -503,6 +541,10 @@ internal sealed class BenchOptions
           --grpc-call <类型>  grpc 模式：unary | server-stream | bidi | fail（错误状态）
           --grpc-size <n>     grpc 模式每条消息的 protobuf 文本载荷字节数，默认 64
           --grpc-count <n>    grpc 模式每次 RPC 的消息条数（双向流=发几条，服务端流=收几条），默认 10
+          --jwt-secret <k>    每请求带 Authorization: Bearer（HS256，sub=bench）
+          --jwt-rs256-key <文件> 读取私钥 PEM，每请求带 RS256 Bearer token
+          --jwt-sub <s>       JWT sub 声明，默认 bench
+          --gen-rsa-keypair <前缀> 生成 <前缀>.key/.pub 两把 PEM 后退出（供功能 A/B 脚本用）
           --out <路径>        把结果以 JSON 写到文件，便于脚本汇总
         """);
 }
@@ -732,4 +774,47 @@ internal sealed class BenchResult
         },
         ttfbMs = new { p50 = Math.Round(TtfbP50, 3), p95 = Math.Round(TtfbP95, 3) }
     }, new JsonSerializerOptions { WriteIndented = true });
+}
+
+/// <summary>压测客户端用的最小 JWT 签发/密钥生成（纯 BCL，仅供功能路径 A/B）。</summary>
+internal static class BenchJwt
+{
+    public static void GenerateRsaKeyPair(String prefix)
+    {
+        using var rsa = RSA.Create(2048);
+        var keyPath = prefix + ".key";
+        var pubPath = prefix + ".pub";
+        var dir = Path.GetDirectoryName(Path.GetFullPath(keyPath));
+        if (!String.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+        File.WriteAllText(keyPath, rsa.ExportPkcs8PrivateKeyPem());
+        File.WriteAllText(pubPath, rsa.ExportSubjectPublicKeyInfoPem());
+        Console.WriteLine($"已生成 RSA 密钥：{keyPath} / {pubPath}");
+    }
+
+    public static String CreateBearer(BenchOptions options)
+    {
+        var alg = options.JwtSecret is not null ? "HS256" : "RS256";
+        var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        var header = Base64Url(Encoding.UTF8.GetBytes($"{{\"alg\":\"{alg}\",\"typ\":\"JWT\"}}"));
+        var sub = JsonSerializer.Serialize(options.JwtSubject);
+        var payload = Base64Url(Encoding.UTF8.GetBytes($"{{\"sub\":{sub},\"iat\":{now},\"exp\":{now + 3600}}}"));
+        var signingInput = header + "." + payload;
+        var data = Encoding.UTF8.GetBytes(signingInput);
+
+        Byte[] signature;
+        if (options.JwtSecret is not null)
+        {
+            signature = HMACSHA256.HashData(Encoding.UTF8.GetBytes(options.JwtSecret), data);
+        }
+        else
+        {
+            using var rsa = RSA.Create();
+            rsa.ImportFromPem(File.ReadAllText(options.JwtRs256KeyPath!));
+            signature = rsa.SignData(data, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+        }
+        return "Bearer " + signingInput + "." + Base64Url(signature);
+    }
+
+    private static String Base64Url(Byte[] bytes)
+        => Convert.ToBase64String(bytes).TrimEnd('=').Replace('+', '-').Replace('/', '_');
 }

@@ -602,7 +602,52 @@ entirely as high throughput**; only the "must carry grpc-status" assertion caugh
 
 ---
 
-## 9. Conclusions
+## 9. Feature-path old/new A/B and a 30-minute short soak (2026-12-15)
+
+`bench.appsettings.json` disables `Cache`, `Jwt`, `Waf` and `NginxAccessLog` to isolate variables, so earlier A/B runs never exercised the rewritten bypass capture stream, JWT key cache, WAF backtracking matcher or batched access-log writer. New script `scripts/feature-ab.ps1`: old build is `eb6b69b` (before the fixes), new build is the current tree; each scenario enables only the target feature and otherwise keeps the bench config identical; old/new gateways restart alternately each round, even rounds run reversed, round 1 is discarded. `GatewayBench` gained `--jwt-secret` / `--jwt-rs256-key` signing and `--gen-rsa-keypair` (pure BCL, no new dependency).
+
+**Measurement-environment warning**: during this 60+ minute session the host drifted by several times (direct backend fell from 127k to 35k; the control group swung between 24.7k and 36.9k in single rounds). Wall-clock throughput is therefore only trustworthy when the effect is far above noise or from adjacent paired runs; for JWT/WAF/access-log we also recorded gateway process `CPU µs/req` (includes the 2s warm-up, so absolute values are high, but both builds use the same definition) as a cross-check less affected by host preemption. Cache conclusions point the same way in both the early stable window and later reruns.
+
+| Scenario | Old `eb6b69b` | New (HEAD) | Reading |
+|---|---|---|---|
+| control (all features off) | 31,918 req/s (stable round) | 32,297 (+1.2%) | within noise |
+| cache-hit small JSON | 88,514 req/s, P50 0.32 ms | 87,419 (−1.2%), P50 0.32 ms | flat; cache hits bypass YARP, hence much faster than control |
+| cache-miss-stream uncacheable small JSON | 31,817 req/s | 31,969 (+0.5%) | flat; buffering a 52 B response is invisible |
+| cache-file-stream uncacheable 1 MB | 705 req/s, P50 8.81 ms, P99 34.2 ms | **1,494 (+111.9%)**, P50 4.07 ms, P99 23.6 ms | old buffered the whole 1 MB in a MemoryStream and copied it again; new streams straight through without capturing |
+| cache-sse SSE (20 concurrency) | TTFB P50 **1,529.77 ms** (≈ whole stream) | **1.58 ms** | old held the whole stream before sending; new streams immediately — three orders of magnitude on first byte |
+| jwt-hs256 | 28,009 req/s (stable round); CPU 675.3 µs/req | 28,761 (+2.7%); CPU 601.3 (−10.9%) | after subtracting control's 8.6%, JWT-specific CPU 143.7→115.3 µs/req (≈ −20%); wall-clock gain within noise |
+| jwt-rs256 | 21,903 req/s (r1); CPU 804.5 µs/req | 24,941 (+13.9%); CPU 722.7 (−10.2%) | after subtracting control, JWT-specific CPU 272.9→236.7 µs/req (−13%); roughly +10–14% throughput, **not multiples** |
+| waf default exemptions + URL scan | 11,617 req/s; CPU 635.2 µs/req | 12,061 (+3.8%); CPU 596.5 (−6.1%) | inside control noise (WAF-specific CPU after subtraction 104→110 µs/req); value is mechanism (no per-request regex/allocations), not measurable throughput |
+| access-log | 13–20% slower across 5 paired rounds; CPU 669.2 µs/req | paired control; CPU 583.4 (−12.8%) | after subtracting control, logging-specific CPU 137.6→97.4 µs/req (−29%); old flushed under the lock on every line once the file exceeded 64 KB |
+
+Three takeaways:
+
+1. **The only order-of-magnitude difference is streaming broken by cache-on GETs in the old build** — SSE first byte 1530 ms→1.6 ms, 1 MB download +112%. That is a defect fix, not a general throughput optimization; it also explains why "cache enabled by default + ordinary GET" wrecked every streaming response and large download.
+2. **JWT and access-log fixes are real but moderate** (cached RSA/HMAC material, cached PEM key, batched flush eliminate per-request RSA import, HMAC object allocation and in-lock disk I/O): roughly +10–20% throughput or −20–30% CPU/request, two orders of magnitude away from "10×".
+3. **The WAF exemption regex construction was indeed per-request waste**, but its absolute cost is <2 µs and invisible at 32 concurrency; the fix is kept for ReDoS-safety and zero allocation. Cache hit/miss overhead on small JSON matches the old build (extra Host/Accept-Encoding key fields and unpacked metadata are buried in noise).
+
+### 9.1 30-minute short soak (existing `soak.appsettings.json`)
+
+Command: `powershell -ExecutionPolicy Bypass -File scripts/soak.ps1 -DurationMinutes 30 -SampleSeconds 120`. Two 15-minute phases, sampled every 2 minutes (16 points); workload uses 20,000 forged XFF IPs and 12,000 query keys with cache enabled, `MaxIpBuckets=10000`, `BucketIdleMinutes=1`.
+
+| Metric | This 30-minute run | Reading |
+|---|---|---|
+| Requests / failures | 24,764,010 / **0** | Phase throughput 14,046 → 14,374 req/s (+2.3%), no decay (host was contended; absolute value ≈43% of normal) |
+| Rate-limit buckets | peak 10,000 (= cap); 10,000 evicted in phase 2 | bounded; idle eviction counter grows after the IP-range switch |
+| Cache | hits 4,205,647 / stores 161,851 (17.0% hit rate) | continuous eviction under the 2,000-entry cap; bypass capture does not retain responses without bound |
+| WorkingSet | 120.4–145.1 MB (14 steady points, mean 127.3, sd 6.3) | sawtooth: 145 MB spike at 20 min dropped back to 126 MB next sample; final 134 MB is another spike |
+| Private Bytes | 68.4–93.3 MB (mean 75.2, sd 6.4) | moves with WorkingSet, non-monotonic |
+| Handles | 2,985–3,148 (mean 3,065, sd 54) | half-run mean 3041 → 3088, then falls back to 3041; no sustained one-way growth |
+| Threads | 37–94 | normal thread-pool scaling |
+| Log directory | 0 MB | at Warning level almost nothing hits disk |
+
+**Be honest about the reading**: the script's first/last-point slope is +25 MB/h WorkingSet and +260 handles/h; linear regression gives +23.3 MB/h (t≈2.1) and +190 handles/h (t≈2.0), slightly above the ±20 MB/h threshold in this document. But the shape is "spike then fall back", not monotonic growth (the 145 MB spike at 20 min fell to 126 MB on the next sample; the final 134 MB matches the earlier 130 MB; handles oscillate around 3000±80), and a 30-minute window with 2-minute sampling on a contended host cannot separate GC retained-heap drift from a <20 MB/h slow leak. So this run supports only: **no sustained one-way growth and no throughput decay; it cannot claim "no leak" the way the four-hour run did**. After rewriting the cache capture stream, a four-hour rerun on a quiet machine is recommended before closing the question.
+
+**Coverage limits**: the existing `soak.appsettings.json` leaves WAF off (the default) and triggers no hot reload, so WAF strike-bucket eviction past the 10,000 cap is covered by unit tests (`WAF 状态：封禁桶打满后过期项会被回收…`) and audit append/compaction by unit tests (`配置快照…审计落盘`), not by this soak's memory curve. Exercising those paths in a soak needs a separate config with WAF Mode=3 + attack traffic and periodic reloads.
+
+---
+
+## 10. Conclusions
 
 - The gateway's **fixed cost is ~1 ms P99**, not a throughput killer; in small-packet/high-rate workloads the
   governance pipeline — not YARP — is the limit.
@@ -633,6 +678,15 @@ entirely as high throughput**; only the "must carry grpc-status" assertion caugh
   RPC; one h2 connection carries 32 streams at 97.6% of the 32-connection rate; streaming and 1 MB
   messages are not buffered; `grpc-status` and trailers-only errors pass through unchanged. The two
   easy-to-miss settings are upstream `HttpRequest.Version=2` and ingress `Protocols=Http2`.
+- **Feature-path A/B found no "10× throughput"**: the only order-of-magnitude difference is the old
+  cache buffering whole responses — SSE first byte 1530 ms → 1.6 ms and 1 MB downloads +112%, which is a
+  streaming defect fix. JWT and access-log mechanism fixes yield ~10–20% throughput or 20–30% less
+  CPU/request; JWT HS256, WAF and small-JSON cache hit/miss stay inside noise. See section 9.
+- **The 30-minute short soak** served 24.76 million requests with zero failures, no throughput decay and
+  10,000 bucket evictions; WorkingSet/handles oscillated with spikes that fell back, and their regression
+  slopes only slightly exceeded the ±20 MB/h threshold (t≈2). It shows "no sustained one-way growth" but
+  is not a substitute for a four-hour rerun on a quiet host; WAF eviction and audit append are covered by
+  unit tests and were not part of this soak configuration.
 
 ---
 
