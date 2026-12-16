@@ -57,12 +57,12 @@ public class AdminStatusMiddleware
         _circuitRegistry = circuitRegistry;
     }
 
-    public async Task Invoke(HttpContext context)
+    // 常见路径同步判断后直接返回下游 Task；只有命中管理端点才进入异步处理。
+    public Task Invoke(HttpContext context)
     {
         if (!_options.Enabled)
         {
-            await _next(context);
-            return;
+            return _next(context);
         }
 
         // POST /admin/reload：配置热重载（需 ReloadEnabled 开启，且仅 localhost）
@@ -70,8 +70,7 @@ public class AdminStatusMiddleware
             && HttpMethods.IsPost(context.Request.Method)
             && context.Request.Path.Equals(_options.ReloadPath, StringComparison.OrdinalIgnoreCase))
         {
-            await HandleReloadAsync(context);
-            return;
+            return HandleReloadAsync(context);
         }
 
         // 配置审计三端点：均要求 ConfigAudit 启用 + ConfigAuditEndpointsEnabled + localhost。
@@ -81,22 +80,19 @@ public class AdminStatusMiddleware
             if (HttpMethods.IsPost(context.Request.Method)
                 && context.Request.Path.Equals(_options.RollbackPath, StringComparison.OrdinalIgnoreCase))
             {
-                await HandleRollbackAsync(context);
-                return;
+                return HandleRollbackAsync(context);
             }
 
             if (HttpMethods.IsGet(context.Request.Method)
                 && context.Request.Path.Equals(_options.SnapshotsPath, StringComparison.OrdinalIgnoreCase))
             {
-                await HandleSnapshotsAsync(context);
-                return;
+                return HandleSnapshotsAsync(context);
             }
 
             if (HttpMethods.IsGet(context.Request.Method)
                 && context.Request.Path.Equals(_options.AuditPath, StringComparison.OrdinalIgnoreCase))
             {
-                await HandleAuditAsync(context);
-                return;
+                return HandleAuditAsync(context);
             }
         }
 
@@ -104,8 +100,7 @@ public class AdminStatusMiddleware
         if (HttpMethods.IsGet(context.Request.Method)
             && context.Request.Path.Equals(_options.Path, StringComparison.OrdinalIgnoreCase))
         {
-            await HandleStatusAsync(context);
-            return;
+            return HandleStatusAsync(context);
         }
 
         // GET /admin：只读状态页（人看得懂的 HTML，浏览器自行轮询上面的 status 端点）。
@@ -114,11 +109,10 @@ public class AdminStatusMiddleware
             && HttpMethods.IsGet(context.Request.Method)
             && context.Request.Path.Equals(_options.DashboardPath, StringComparison.OrdinalIgnoreCase))
         {
-            await HandleDashboardAsync(context);
-            return;
+            return HandleDashboardAsync(context);
         }
 
-        await _next(context);
+        return _next(context);
     }
 
     private async Task HandleStatusAsync(HttpContext context)

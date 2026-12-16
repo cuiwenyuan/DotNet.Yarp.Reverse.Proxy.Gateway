@@ -172,31 +172,53 @@ public class RateLimitMiddleware
         _metrics = metrics;
     }
 
-    public async Task Invoke(HttpContext context)
+    // 未启用 delay 平滑时整条路径同步完成：允许就直接返回下游 Task，拒绝才异步写 429。
+    // 只有确实需要等待放行（delay 模式）的请求才进入异步等待循环。
+    public Task Invoke(HttpContext context)
     {
         var options = _state.Options;
         // 直接传 IPAddress：分桶键不再需要 ToString()，省掉每请求一个字符串分配 + 字符串哈希。
         var ip = context.Connection.RemoteIpAddress;
 
-        // delay 平滑模式：最多重试等待 MaxDelayMs
-        var deadline = Environment.TickCount64 + Math.Max(0, options.MaxDelayMs);
-        var delayed = false;
-        SimpleRateLimiter.RateLimitInfo info;
-        while (true)
+        var info = _state.Acquire(ip);
+        if (info.Allowed)
         {
-            info = _state.Acquire(ip);
-            if (info.Allowed) break;
+            return Complete(context, info, delayed: false);
+        }
 
-            var delayMs = options.DelayEnabled ? info.WaitMs : int.MaxValue;
+        if (options.DelayEnabled)
+        {
+            var deadline = Environment.TickCount64 + Math.Max(0, options.MaxDelayMs);
+            if (info.WaitMs > 0 && Environment.TickCount64 + info.WaitMs <= deadline)
+            {
+                return InvokeDelayedAsync(context, ip, info, deadline);
+            }
+        }
+
+        return Complete(context, info, delayed: false);
+    }
+
+    private async Task InvokeDelayedAsync(HttpContext context, IPAddress? ip, SimpleRateLimiter.RateLimitInfo info, long deadline)
+    {
+        var delayed = false;
+        while (!info.Allowed)
+        {
+            var delayMs = info.WaitMs;
             if (delayMs > 0 && Environment.TickCount64 + delayMs <= deadline)
             {
                 delayed = true;
                 await Task.Delay(delayMs);
+                info = _state.Acquire(ip);
                 continue;
             }
             break;
         }
 
+        await Complete(context, info, delayed);
+    }
+
+    private Task Complete(HttpContext context, SimpleRateLimiter.RateLimitInfo info, bool delayed)
+    {
         SetRateLimitHeaders(context, info);
 
         if (!info.Allowed)
@@ -205,13 +227,12 @@ public class RateLimitMiddleware
             GatewayLogger.Warn($"限流触发：{context.Connection.RemoteIpAddress} -> {context.Request.Path}");
             context.Response.StatusCode = StatusCodes.Status429TooManyRequests;
             context.Response.Headers.RetryAfter = info.ResetSeconds > 0 ? info.ResetSeconds.ToString() : "60";
-            await context.Response.WriteAsync("Too Many Requests");
-            return;
+            return context.Response.WriteAsync("Too Many Requests");
         }
 
         if (delayed) _metrics?.RecordRateLimitDelayed();
         _metrics?.RecordRateLimitAllowed();
-        await _next(context);
+        return _next(context);
     }
 
     private void SetRateLimitHeaders(HttpContext context, SimpleRateLimiter.RateLimitInfo info)

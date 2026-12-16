@@ -57,14 +57,18 @@ public class CorrelationIdMiddleware
         _headerName = string.IsNullOrWhiteSpace(options.HeaderName) ? "X-Request-ID" : options.HeaderName;
     }
 
-    public async Task Invoke(HttpContext context)
+    public Task Invoke(HttpContext context)
     {
         if (!_options.Enabled)
         {
-            await _next(context);
-            return;
+            return _next(context);
         }
 
+        return InvokeEnabledAsync(context);
+    }
+
+    private async Task InvokeEnabledAsync(HttpContext context)
+    {
         try
         {
             // 初始化全部放进 try：若写响应头抛异常，finally 仍能清理 AsyncLocal，

@@ -20,7 +20,7 @@ public class RequestSizeLimitMiddleware
         _options = options;
     }
 
-    public async Task Invoke(HttpContext context)
+    public Task Invoke(HttpContext context)
     {
         if (_options.Enabled && context.Request.ContentLength is long length && length > _options.MaxBytes)
         {
@@ -28,10 +28,9 @@ public class RequestSizeLimitMiddleware
                 $"请求体超限：{context.Connection.RemoteIpAddress} -> {context.Request.Path} " +
                 $"({length} bytes > {_options.MaxBytes})");
             context.Response.StatusCode = _options.StatusCode;
-            await context.Response.WriteAsync("Payload Too Large");
-            return;
+            return context.Response.WriteAsync("Payload Too Large");
         }
 
-        await _next(context);
+        return _next(context);
     }
 }

@@ -52,7 +52,7 @@ public class RetryMiddleware
         _metrics = metrics;
     }
 
-    public async Task Invoke(HttpContext context)
+    public Task Invoke(HttpContext context)
     {
         var contentLength = context.Response.ContentLength;
         if (!_options.Enabled
@@ -61,10 +61,14 @@ public class RetryMiddleware
             // 已知是大响应（后端给了 Content-Length 且超过前缀上限）就别缓冲了，直接透传。
             || (contentLength.HasValue && contentLength.Value > MaxBufferBytes))
         {
-            await _next(context);
-            return;
+            return _next(context);
         }
 
+        return InvokeRetryableAsync(context);
+    }
+
+    private async Task InvokeRetryableAsync(HttpContext context)
+    {
         _metrics?.RecordRetryRequest();
         var originalBody = context.Response.Body;
         // 池化缓冲流：GET/HEAD 是热路径，复用对象与内存流，避免每请求两次堆分配。

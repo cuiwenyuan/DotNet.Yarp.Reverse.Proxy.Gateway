@@ -130,10 +130,11 @@ public static class GatewayHostFactory
     private static void ConfigurePipeline(WebApplication app)
     {
         // 先保存原始连接 IP：管理端点必须用它做 localhost 判定，不能被 X-Forwarded-For 污染。
-        app.Use(async (context, next) =>
+        // 同步透传：不在这里创建 async 状态机。
+        app.Use((context, next) =>
         {
             context.Items[AdminStatusMiddleware.OriginalRemoteIpItemsKey] = context.Connection.RemoteIpAddress;
-            await next();
+            return next();
         });
 
         // 在 IIS / 前置代理后正确还原客户端真实 IP 与协议（对应 nginx 的 set_real_ip / X-Forwarded-*）。

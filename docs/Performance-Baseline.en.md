@@ -773,7 +773,57 @@ Reading:
 
 ---
 
-## 12. Conclusions
+## 12. Architecture-level optimizations: synchronous middleware pass-through and upstream HTTP/2 multiplexing (2026-12-16)
+
+Section 11 closed by saying there is no room left in nanosecond-shaving inside middleware: progress requires reducing per-request framework work. This section attacks two sources: (1) **synchronous pass-through** — stop wrapping every middleware in an `async` method that awaits `_next(context)`, which allocates a boxed state machine and continuation per layer even on the disabled/pass-through path; (2) **upstream h2c multiplexing** — use existing YARP cluster settings to collapse 32 concurrent requests from 32 HTTP/1.1 connections to one HTTP/2 connection. The test suite stays **76/76**, with no new NuGet dependency.
+
+### 12.1 Changes
+
+**Synchronous pass-through** (`Gateway.Core` plus the outermost `OriginalRemoteIp` closure):
+
+- Covers `Waf`, `AspxBlocker`, `IpFilter`, `RequestSizeLimit`, `Cors`, `RateLimit`, `ConcurrencyLimit`, `ApiKeyAuth`, `JwtAuth`, `ResponseCache`, `Retry`, `CorrelationId`, `CircuitBreaker`, `AdminStatus`, `NginxAccessLog` and `ProxyLogging`.
+- Pattern: `public Task Invoke(HttpContext context)` performs only synchronous pre-checks/header writes and returns `_next(context)` directly on the common path. Genuinely asynchronous branches (reading request bodies, writing 401/403/413/429/503 responses, waiting for a concurrency slot, wrapping the response stream for cache/retry, post-response accounting) move to private async methods reached only when needed.
+- `RateLimitMiddleware` completes the entire allowed path synchronously when delay smoothing is off (acquire token + write `X-Rate-Limit-*` headers + forward); when delay is enabled and waiting is actually required it keeps the original wait loop.
+- `SecurityHeadersMiddleware` caches its `OnStarting` delegate in the constructor and uses `HttpContext` directly as state, removing the per-request tuple boxing + method-group delegate allocation.
+- Semantics are unchanged: switches are still read from the current options per request (hot-reload behavior untouched); only the state-machine/continuation overhead is removed. The bench config has 10+ layers either disabled or passing straight through, and each used to box a state machine just to `await _next`.
+
+**Upstream HTTP/2 multiplexing**:
+
+- No gateway code change is needed — YARP clusters already support `HttpRequest.Version = "2"` and `HttpRequest.VersionPolicy = "RequestVersionExact"`. New script `scripts/upstream-ab.ps1` starts from `scripts/bench.appsettings.json`, changes only the cluster destination port and those two settings, and alternates HTTP/1.1 vs h2c runs (the bench backend already exposes port 5102 with explicit `HttpProtocols.Http2`).
+- Caveats: `RequestVersionExact` never silently downgrades — an unsupported backend fails outright (502). h2c prior-knowledge needs the backend to enable cleartext HTTP/2 explicitly (HTTPS backends negotiate via ALPN); cleartext h2c belongs on loopback/trusted networks only; if target concurrency exceeds the server's max streams per connection (Kestrel default 100), set `HttpClient.EnableMultipleHttp2Connections=true` or raise `MaxStreamsPerConnection`. `bench.appsettings.json` stays on HTTP/1.1 so historical baselines keep their definition.
+
+### 12.2 End-to-end results
+
+**Synchronous pass-through** (old `effb97d` vs current build, `scripts/feature-ab.ps1 -OldRef effb97d -Only control -Rounds 5 -Duration 10 -Warmup 2`, 32 concurrent small JSON, round 1 dropped):
+
+| Metric | old | new | Delta |
+| --- | --- | --- | --- |
+| RPS | 29,291 | 32,588 | **+11.3%** |
+| Gateway CPU µs/req | 358.0 | 308.1 | **−13.9%** |
+| P50 / P99 ms | 0.99 / 2.75 | 0.88 / 2.55 | both improved |
+
+Every steady round (2–5) agrees: new CPU 296–321 µs/req vs old 343–369 µs/req, RPS 31.0k–33.2k vs 28.9k–30.3k.
+
+**Upstream h2c** (current build, `scripts/upstream-ab.ps1 -Rounds 5 -Duration 10 -Warmup 2`, same 32 concurrent small JSON, round 1 dropped):
+
+| Variant | RPS | P50 ms | P99 ms | Gateway CPU µs/req |
+| --- | --- | --- | --- | --- |
+| control (HTTP/1.1) | 33,144 | 0.87 | 2.55 | 303.4 |
+| h2c (HTTP/2 multiplexing) | 36,294 | 0.78 | 2.45 | 282.5 |
+| Delta | **+9.5%** | | | **−6.9%** |
+
+In all four steady rounds h2c beats its paired control on RPS; CPU is lower in three rounds and flat in one. Approximate product of the two changes (across two measurement batches, not one run): old HTTP/1.1 29.3k / 358 µs → current h2c 36.3k / 282.5 µs, about **+24% RPS / −21% CPU**.
+
+Reading: this confirms section 10's diagnosis — the gain comes from cutting per-request framework work (state machines/continuations and upstream connection-pool/socket cost), not from shaving middleware nanoseconds. The remaining gap is still two socket hops, Kestrel/HttpClient protocol handling and YARP forwarding; h2c is only available when the backend supports it.
+
+### 12.3 Verification
+
+- 76/76 unit tests pass; each middleware keeps its original enable/pass/reject/delay/post-accounting semantics (only the synchronous fast path was split out).
+- 3-minute soak smoke (`scripts/soak.ps1 -DurationMinutes 3 -SampleSeconds 30`): 2.69 million requests, 0 failures, no throughput decay, and the phase-2 IP switch evicted all 10,000 idle rate-limit buckets. The four-hour soak rerun is still pending a quiet host.
+
+---
+
+## 13. Conclusions
 
 - The gateway's **fixed cost is ~1 ms P99**, not a throughput killer; in small-packet/high-rate workloads the
   governance pipeline — not YARP — is the limit.
@@ -822,6 +872,12 @@ Reading:
   slopes only slightly exceeded the ±20 MB/h threshold (t≈2). It shows "no sustained one-way growth" but
   is not a substitute for a four-hour rerun on a quiet host; WAF eviction and audit append are covered by
   unit tests and were not part of this soak configuration.
+- **Architecture-level optimization (section 12)**: synchronous middleware pass-through removes the async
+  state machine from ~12 layers that previously awaited `_next` even when disabled/passing through
+  (old `effb97d` → current: +11.3% RPS, −13.9% CPU); upstream h2c multiplexing adds another +9.5% RPS and
+  −6.9% CPU (approximate product +24% RPS / −21% CPU). The direction is right — cut per-request
+  framework/upstream connection work — but it still does not change the "not 10×" conclusion; h2c requires
+  backend support and is not enabled by default.
 
 ---
 

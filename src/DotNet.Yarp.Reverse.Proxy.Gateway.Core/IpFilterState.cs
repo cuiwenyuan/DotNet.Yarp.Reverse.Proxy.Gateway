@@ -92,17 +92,16 @@ public class IpFilterMiddleware
         _state = state;
     }
 
-    public async Task Invoke(HttpContext context)
+    public Task Invoke(HttpContext context)
     {
         var ip = context.Connection.RemoteIpAddress;
         if (_state.IsBlocked(ip))
         {
             GatewayLogger.Warn($"IP 过滤拦截：{ip} -> {context.Request.Path}");
             context.Response.StatusCode = _state.StatusCode;
-            await context.Response.WriteAsync("Forbidden");
-            return;
+            return context.Response.WriteAsync("Forbidden");
         }
 
-        await _next(context);
+        return _next(context);
     }
 }

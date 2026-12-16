@@ -214,13 +214,14 @@ public class WafMiddleware
         _metrics = metrics;
     }
 
-    public async Task Invoke(HttpContext context)
+    // 关闭/豁免/不扫请求体时全部同步判断后直接返回下游 Task，不创建 async 状态机；
+    // 只有确实需要读取请求体（ScanBody）或写拦截响应时才异步。
+    public Task Invoke(HttpContext context)
     {
         var options = _options;
         if (!options.Enabled || options.Mode <= 0)
         {
-            await _next(context);
-            return;
+            return _next(context);
         }
 
         // 自动封禁期内：所有请求直接拒绝（不只命中攻击特征的）
@@ -229,8 +230,7 @@ public class WafMiddleware
         {
             _metrics?.RecordWafBlocked();
             context.Response.StatusCode = NormalizeStatus(options.StatusCode);
-            await context.Response.WriteAsync(options.BlockContent);
-            return;
+            return context.Response.WriteAsync(options.BlockContent);
         }
 
         var path = context.Request.Path.Value ?? string.Empty;
@@ -239,17 +239,26 @@ public class WafMiddleware
         // 豁免判断（路径 / UA 通配符），放在检测前，零检测成本
         if (IsExemptPath(path, options.ExemptPaths) || IsExempt(ua, options.ExemptUserAgents))
         {
-            await _next(context);
-            return;
+            return _next(context);
         }
 
-        string? body = null;
         if (options.ScanBody && IsTextContentType(context.Request.ContentType))
         {
-            body = await ReadBodyAsync(context.Request, options.MaxBodyBytes);
+            return InvokeScanBodyAsync(context, options, ip, path, ua);
         }
 
-        var url = context.Request.Path.Value ?? string.Empty;
+        return DetectAndContinue(context, options, ip, path, ua, body: null);
+    }
+
+    private async Task InvokeScanBodyAsync(HttpContext context, WafOptions options, System.Net.IPAddress? ip, string path, string ua)
+    {
+        var body = await ReadBodyAsync(context.Request, options.MaxBodyBytes);
+        await DetectAndContinue(context, options, ip, path, ua, body);
+    }
+
+    private Task DetectAndContinue(HttpContext context, WafOptions options, System.Net.IPAddress? ip, string path, string ua, string? body)
+    {
+        var url = path;
         if (!string.IsNullOrEmpty(context.Request.QueryString.Value)) url += context.Request.QueryString.Value;
 
         WafThreat? threat = null;
@@ -279,12 +288,11 @@ public class WafMiddleware
             {
                 _metrics?.RecordWafBlocked();
                 context.Response.StatusCode = NormalizeStatus(options.StatusCode);
-                await context.Response.WriteAsync(options.BlockContent);
-                return;
+                return context.Response.WriteAsync(options.BlockContent);
             }
         }
 
-        await _next(context);
+        return _next(context);
     }
 
     private static int NormalizeStatus(int code)

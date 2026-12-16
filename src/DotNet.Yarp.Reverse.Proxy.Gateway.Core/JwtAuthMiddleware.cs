@@ -28,27 +28,25 @@ public class JwtAuthMiddleware
         _options = authOptions.Jwt;
     }
 
-    public async Task Invoke(HttpContext context)
+    // 校验全部是同步操作：通过时直接把下游 Task 返回给框架，不再让每个已鉴权请求承担一次 async 状态机。
+    public Task Invoke(HttpContext context)
     {
         if (!_options.Enabled)
         {
-            await _next(context);
-            return;
+            return _next(context);
         }
 
         var authHeader = context.Request.Headers.Authorization.ToString();
         if (!authHeader.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase))
         {
-            await RejectAsync(context);
-            return;
+            return RejectAsync(context);
         }
 
         var token = authHeader["Bearer ".Length..].Trim();
         if (!JwtToken.TryValidate(token, _options, out var sub))
         {
             GatewayLogger.Warn($"JWT 校验失败：{context.Connection.RemoteIpAddress} -> {context.Request.Path}");
-            await RejectAsync(context);
-            return;
+            return RejectAsync(context);
         }
 
         // 透传用户标识给后端（对应 nginx 的 proxy_set_header X-Jwt-Sub）
@@ -56,7 +54,7 @@ public class JwtAuthMiddleware
         context.Request.Headers[headerName] = sub;
         context.Items["JwtSubject"] = sub;
 
-        await _next(context);
+        return _next(context);
     }
 
     private async Task RejectAsync(HttpContext context)

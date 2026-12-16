@@ -28,17 +28,21 @@ public class CircuitBreakerMiddleware
         _metrics = metrics;
     }
 
-    public async Task Invoke(HttpContext context)
+    public Task Invoke(HttpContext context)
     {
         // 配置从注册表读取原子发布的快照，不使用注入的裸 options 活对象——
         // 后者会被热重载原地改写，可能与分桶状态跨代组合。构造函数保留 options 参数只为兼容既有 DI 构造。
         var options = _registry.Options;
         if (!options.Enabled)
         {
-            await _next(context);
-            return;
+            return _next(context);
         }
 
+        return InvokeEnabledAsync(context, options);
+    }
+
+    private async Task InvokeEnabledAsync(HttpContext context, CircuitBreakerOptions options)
+    {
         var key = GetBucketKey(context);
         var breaker = _registry.GetOrAdd(key);
 

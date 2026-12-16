@@ -109,16 +109,20 @@ public class ConcurrencyLimitMiddleware
         _metrics = metrics;
     }
 
-    public async Task Invoke(HttpContext context)
+    public Task Invoke(HttpContext context)
     {
         // 整段只使用这一代配置快照：热重载不会让"判断启用"与"占槽/归还"跨代错位。
         var options = _state.Options;
         if (!options.Enabled)
         {
-            await _next(context);
-            return;
+            return _next(context);
         }
 
+        return InvokeEnabledAsync(context, options);
+    }
+
+    private async Task InvokeEnabledAsync(HttpContext context, ConcurrencyLimitOptions options)
+    {
         var waitStartedAt = Environment.TickCount64;
         var acquired = _state.TryAcquire(options);
         if (!acquired && options.WaitEnabled)

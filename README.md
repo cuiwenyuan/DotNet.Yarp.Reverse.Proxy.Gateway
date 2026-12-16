@@ -297,6 +297,7 @@ DotNet.Yarp.Reverse.Proxy.Gateway/   # 仓库根（本地工作目录名可能�
 │   ├── ab-benchmark.ps1                  # 交替 A/B：两份发布轮流打压，消除单轮噪声
 │   ├── feature-ab.ps1                    # 功能路径新旧版 A/B：缓存/JWT/WAF/访问日志开启时的交替对比
 │   ├── ablation.ps1                      # 中间件消融：逐个关闭可选组件，量化每请求 CPU 成本
+│   ├── upstream-ab.ps1                   # 上游传输 A/B：HTTP/1.1 对 h2c 多路复用交替压测
 │   ├── profile-cpu.ps1                   # dotnet-trace 调用栈采样：按中间件归因请求线程时间
 │   ├── soak.ps1                          # 长稳压测：内存/句柄/分桶回收采样（默认 45 分钟两阶段）
 │   ├── tls-benchmark.ps1                 # TLS / HTTP2 压测：自签证书 + 双端点，比明文/TLS/h2 与 CPU

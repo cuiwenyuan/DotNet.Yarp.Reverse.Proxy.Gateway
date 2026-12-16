@@ -24,7 +24,9 @@ public class AspxBlockerMiddleware
         _options = options;
     }
 
-    public async Task Invoke(HttpContext context)
+    // 热路径做成同步透传：绝大多数请求不命中黑名单，直接返回下游 Task，
+    // 不创建 async 状态机、不多一次 await 续体。拒绝路径才进入异步写响应。
+    public Task Invoke(HttpContext context)
     {
         var extensions = ResolveExtensions();
         if (_options.Enabled && extensions.Length > 0)
@@ -32,14 +34,18 @@ public class AspxBlockerMiddleware
             var path = context.Request.Path.Value ?? string.Empty;
             if (HasBlockedSegment(path, extensions))
             {
-                GatewayLogger.Warn($"扩展名黑名单拦截：{context.Connection.RemoteIpAddress} -> {path}");
-                context.Response.StatusCode = _options.StatusCode;
-                await context.Response.WriteAsync("Forbidden");
-                return;
+                return RejectAsync(context, path);
             }
         }
 
-        await _next(context);
+        return _next(context);
+    }
+
+    private Task RejectAsync(HttpContext context, string path)
+    {
+        GatewayLogger.Warn($"扩展名黑名单拦截：{context.Connection.RemoteIpAddress} -> {path}");
+        context.Response.StatusCode = _options.StatusCode;
+        return context.Response.WriteAsync("Forbidden");
     }
 
     /// <summary>按当前配置缓存带前导点的扩展名（配置未变时零分配）；热重载替换数组后自动重建。</summary>

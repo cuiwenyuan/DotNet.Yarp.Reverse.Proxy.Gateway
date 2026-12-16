@@ -14,26 +14,31 @@ public class SecurityHeadersMiddleware
 {
     private readonly RequestDelegate _next;
     private readonly SecurityHeadersOptions _options;
+    private readonly Func<object, Task> _onStarting;
 
     public SecurityHeadersMiddleware(RequestDelegate next, SecurityHeadersOptions options)
     {
         _next = next;
         _options = options;
+        _onStarting = ApplyHeaders;
     }
 
     public Task Invoke(HttpContext context)
     {
         if (_options.Enabled)
         {
-            context.Response.OnStarting(ApplyHeaders, (context, _options));
+            // 复用构造期缓存好的委托，并把 HttpContext 本身当 state：
+            // 旧写法每请求 `(context, _options)` 元组装箱 + 方法组转新委托，这里是每请求零分配。
+            context.Response.OnStarting(_onStarting, context);
         }
 
         return _next(context);
     }
 
-    private static Task ApplyHeaders(object state)
+    private Task ApplyHeaders(object state)
     {
-        var (context, options) = ((HttpContext, SecurityHeadersOptions))state;
+        var context = (HttpContext)state;
+        var options = _options;
         var headers = context.Response.Headers;
         SetIfAbsent(headers, "X-Frame-Options", options.XFrameOptions);
         SetIfAbsent(headers, "X-Content-Type-Options", options.XContentTypeOptions);

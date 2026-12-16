@@ -62,15 +62,20 @@ public class ResponseCacheMiddleware
         _metrics = metrics;
     }
 
-    public async Task Invoke(HttpContext context)
+    // 关闭/不可缓存是最常见情况：同步透传，直接返回下游 Task。
+    public Task Invoke(HttpContext context)
     {
         if (!_options.Enabled || !IsCacheableRequest(context))
         {
             _metrics?.RecordCacheBypass();
-            await _next(context);
-            return;
+            return _next(context);
         }
 
+        return InvokeCacheableAsync(context);
+    }
+
+    private async Task InvokeCacheableAsync(HttpContext context)
+    {
         var key = BuildKey(context);
 
         // 命中缓存：body 与 meta 来自同一条目，不会错配。

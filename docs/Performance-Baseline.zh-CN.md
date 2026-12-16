@@ -724,7 +724,60 @@ powershell -ExecutionPolicy Bypass -File scripts/profile-cpu.ps1
 
 ---
 
-## 12. 结论
+## 12. 架构级优化：中间件同步透传与上游 HTTP/2 多路复用（2026-12-16）
+
+第 11 节末尾已经指出：继续在中间件里抠纳秒没有空间，要提升得减少每请求的框架工作。本节从两个方向动手，测试仍为 **76/76 通过**，没有新增 NuGet：
+
+1. **中间件同步透传**：不再让每个中间件都用 `async` 方法 `await _next(context)`（缺省/放行路径也会为每层分配一个装箱状态机并串一次续体），改为同步判断后直接返回下游 `Task`。
+2. **上游 h2c 多路复用**：用 YARP 已有的集群配置，把 32 路并发从 32 条 HTTP/1.1 连接收敛到一条 HTTP/2 连接。
+
+### 12.1 改动
+
+**同步透传**（`Gateway.Core` 与管线最外层的 `OriginalRemoteIp` 闭包）：
+
+- 覆盖 `Waf`、`AspxBlocker`、`IpFilter`、`RequestSizeLimit`、`Cors`、`RateLimit`、`ConcurrencyLimit`、`ApiKeyAuth`、`JwtAuth`、`ResponseCache`、`Retry`、`CorrelationId`、`CircuitBreaker`、`AdminStatus`、`NginxAccessLog`、`ProxyLogging`。
+- 统一模式：`public Task Invoke(HttpContext context)` 只做同步的前置判断/头写入；放行时直接 `return _next(context)`。真正需要异步的路径（读取请求体、写 401/403/413/429/503 响应、等待并发槽位、响应缓存包装流、重试缓冲、响应头发出后的统计等）拆到私有 async 方法，只有命中时才进入。
+- `RateLimitMiddleware` 在未开启 delay 平滑时整条允许路径（取令牌 + 写 `X-Rate-Limit-*` 头 + 转发）同步完成；开启 delay 且确实需要等待时仍走原有等待循环。
+- `SecurityHeadersMiddleware` 的 `OnStarting` 回调在构造期缓存委托、直接用 `HttpContext` 作 state，去掉每请求一次的元组装箱与方法组转委托分配。
+- 语义保持不变：所有开关判断仍按请求读取当前配置（热重载语义不变），只是少了状态机与续体开销。压测配置里有 10 余层处于关闭或直接放行状态的中间件，它们此前每层都要为 `await _next` 付一次状态机装箱。
+
+**上游 HTTP/2 多路复用**：
+
+- 不改网关代码——YARP 集群配置本来就支持：`HttpRequest.Version = "2"`、`HttpRequest.VersionPolicy = "RequestVersionExact"`。新增 `scripts/upstream-ab.ps1`，在 `scripts/bench.appsettings.json` 基础上只改集群目标端口与这两项，交替重启对照 HTTP/1.1 与 h2c（压测后端已有 5102 端口显式 `HttpProtocols.Http2`）。
+- 注意事项：`RequestVersionExact` 不会静默降级，后端不支持对应协议会直接失败（返回 502）；h2c prior-knowledge 要求后端显式开启明文 HTTP/2（HTTPS 后端则走 ALPN 协商）；明文 h2c 只适用于回环/可信内网；单连接承载的服务端并发流上限（Kestrel 默认 100）低于目标并发时，可配 `HttpClient.EnableMultipleHttp2Connections=true` 或提高服务端 `MaxStreamsPerConnection`。`bench.appsettings.json` 默认仍保持 HTTP/1.1，不改历史基线口径。
+
+### 12.2 端到端结果
+
+**中间件同步透传**（旧 `effb97d` 对当前版本，`scripts/feature-ab.ps1 -OldRef effb97d -Only control -Rounds 5 -Duration 10 -Warmup 2`，32 并发小 JSON，丢弃第 1 轮）：
+
+| 指标 | old | new | 变化 |
+| --- | --- | --- | --- |
+| RPS | 29,291 | 32,588 | **+11.3%** |
+| 网关 CPU µs/req | 358.0 | 308.1 | **−13.9%** |
+| P50 / P99 ms | 0.99 / 2.75 | 0.88 / 2.55 | 同步改善 |
+
+第 2–5 轮逐轮都成立：新版 CPU 296–321 µs/req 对旧版 343–369 µs/req，RPS 新版 31.0k–33.2k 对旧版 28.9k–30.3k。
+
+**上游 h2c**（当前版本，`scripts/upstream-ab.ps1 -Rounds 5 -Duration 10 -Warmup 2`，同为 32 并发小 JSON，丢弃第 1 轮）：
+
+| 版本 | RPS | P50 ms | P99 ms | 网关 CPU µs/req |
+| --- | --- | --- | --- | --- |
+| control（HTTP/1.1） | 33,144 | 0.87 | 2.55 | 303.4 |
+| h2c（HTTP/2 多路复用） | 36,294 | 0.78 | 2.45 | 282.5 |
+| 变化 | **+9.5%** | | | **−6.9%** |
+
+四轮稳态中 h2c 的 RPS 每轮都高于相邻 control，CPU 三轮更低、一轮基本持平；把两项近似连乘（跨两个测量批次的估算，不是同一次实验）：旧版 HTTP/1.1 的 29.3k / 358 µs → 当前版 h2c 的 36.3k / 282.5 µs，约 **+24% RPS / −21% CPU**。
+
+判读：这验证了第 10 节的判断——提升来自减少每请求框架工作（状态机/续体与上游连接池/socket 开销），而不是继续在治理逻辑里抠纳秒。剩下的差距仍在两跳 socket I/O、Kestrel 与 HttpClient 的协议处理、YARP 转发本身；h2c 也只能在后端支持时启用，因此离「相对直连 10 倍」仍很远。
+
+### 12.3 复核
+
+- 76/76 单测通过；各中间件的开关、放行、拒绝、延迟、后置统计分支保持原语义（仅把同步快路径提出来）。
+- 3 分钟 soak 冒烟（`scripts/soak.ps1 -DurationMinutes 3 -SampleSeconds 30`）：269 万请求、0 失败，吞吐未衰减，第 2 段换 IP 后回收 10000 个空闲限流桶；4 小时长稳复测仍待环境稳定时补做。
+
+---
+
+## 13. 结论
 
 - 网关的**固定成本约 1 ms**（P99 增量），不是吞吐杀手；小包高频场景下吞吐受限于治理管线而非 YARP。
 - 默认配置里真正该改的两处已改：**体日志默认关**、**压缩加阈值**。
@@ -741,6 +794,7 @@ powershell -ExecutionPolicy Bypass -File scripts/profile-cpu.ps1
 - **开启功能的路径没有“10 倍吞吐”**：唯一数量级差异是旧版缓存开启时整段缓冲——SSE 首包 1530ms → 1.6ms、1MB 下载 +112%；这是流式缺陷修复。JWT/访问日志的机制修复带来约 10%–20% 吞吐或 20%–30% CPU/请求改善；JWT HS256、WAF、缓存命中/未命中小 JSON 在噪声内。详见第 9 节。
 - **中间件消融与采样拆解**：采样显示请求线程时间 68.5% 在下游（回环 socket I/O 31%、YARP 调用的运行时 34%、YARP 自身 3%），自研中间件合计 31%。慢态下 8 个可关闭组件全关看似省 11% CPU，但同轮的 ±30 µs 噪声带与被测项同量级，应视为上界。随后优化了 Retry 缓冲池（TLS 槽 + 共享池、直通不建状态机）与 CorrelationId 生成（线程本地序号、无全局原子自增）：隔离微基准两项各降约 15%–30%，端到端 5 轮 A/B 为 −0.1% CPU（+0.4% RPS，噪声内），单项消融的 Retry/CorrelationId 成本也回落到噪声内。微优化不改「中间件不是 10 倍所在」的结论。详见第 10、11 节。
 - **30 分钟短 soak**：2476 万请求零失败、吞吐无衰减、分桶回收 10000 个；WS/句柄呈尖峰回落式震荡，线性斜率略高于 ±20MB/h 门槛（t≈2），只能判定“无持续单向增长”，不能替代环境稳定时的 4 小时复测；WAF 淘汰与审计追加写由单测覆盖、未包含在该 soak 配置中。
+- **架构级优化（第 12 节）**：中间件同步透传把约 12 层「关闭/放行也要 await」的 async 状态机去掉（旧 `effb97d` → 当前：+11.3% RPS、−13.9% CPU）；上游 h2c 多路复用再带来 +9.5% RPS、−6.9% CPU（两项近似连乘约 +24% RPS / −21% CPU）。方向确认是减少每请求框架/上游连接成本，仍不足以改变「不是 10 倍」的结论；h2c 需后端支持，默认配置不改。
 
 ---
 

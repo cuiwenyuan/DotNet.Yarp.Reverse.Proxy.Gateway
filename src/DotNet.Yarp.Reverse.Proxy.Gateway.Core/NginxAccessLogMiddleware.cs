@@ -180,14 +180,18 @@ public class NginxAccessLogMiddleware
         _writer = writer;
     }
 
-    public async Task Invoke(HttpContext context)
+    public Task Invoke(HttpContext context)
     {
         if (!_options.Enabled)
         {
-            await _next(context);
-            return;
+            return _next(context);
         }
 
+        return InvokeEnabledAsync(context);
+    }
+
+    private async Task InvokeEnabledAsync(HttpContext context)
+    {
         var isUpgrade = context.WebSockets.IsWebSocketRequest || context.Request.Headers.ContainsKey("Upgrade");
 
         // 非升级请求：包装响应流以统计实际写入字节数（含分块）。

@@ -18,7 +18,7 @@ public class CorsMiddleware
         _options = options;
     }
 
-    public async Task Invoke(HttpContext context)
+    public Task Invoke(HttpContext context)
     {
         var allowedOrigins = _options.AllowedOrigins ?? Array.Empty<string>();
         var requestOrigin = context.Request.Headers.Origin.ToString();
@@ -57,10 +57,10 @@ public class CorsMiddleware
         if (HttpMethods.IsOptions(context.Request.Method))
         {
             context.Response.StatusCode = StatusCodes.Status204NoContent;
-            return;
+            return Task.CompletedTask;
         }
 
-        await _next(context);
+        return _next(context);
     }
 
     /// <summary>

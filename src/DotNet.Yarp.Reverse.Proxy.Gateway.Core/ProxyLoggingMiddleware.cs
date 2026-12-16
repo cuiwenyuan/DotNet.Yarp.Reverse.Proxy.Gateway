@@ -44,19 +44,24 @@ public class ProxyLoggingMiddleware
         _options = options;
     }
 
-    public async Task Invoke(HttpContext context)
+    public Task Invoke(HttpContext context)
     {
         // 两级短路，都必须是"零分配"的：
         //   1) Enabled=false —— 显式关闭；
         //   2) 当前日志级别已把 Info 过滤掉（生产常配 Warning）—— 此时拼出来的整行
         //      字符串会被日志系统直接丢弃，属于纯浪费。压测显示这一条就占本中间件
         //      开销的绝大部分（约 15% RPS），所以必须在 Stopwatch 之前就退出。
+        // 直接返回下游 Task，不经过本中间件的 async 状态机。
         if (!_options.Enabled || !IsInfoEnabled())
         {
-            await _next(context);
-            return;
+            return _next(context);
         }
 
+        return InvokeLoggingAsync(context);
+    }
+
+    private async Task InvokeLoggingAsync(HttpContext context)
+    {
         var startTimestamp = Stopwatch.GetTimestamp();
 
         // 升级类请求（WebSocket/gRPC）不接管响应体，否则会破坏双向流。

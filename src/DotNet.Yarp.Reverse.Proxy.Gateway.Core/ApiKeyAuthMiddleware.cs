@@ -18,7 +18,7 @@ public class ApiKeyAuthMiddleware
         _options = options;
     }
 
-    public async Task Invoke(HttpContext context)
+    public Task Invoke(HttpContext context)
     {
         if (_options.Required)
         {
@@ -27,14 +27,13 @@ public class ApiKeyAuthMiddleware
             {
                 GatewayLogger.Warn($"认证失败：{context.Connection.RemoteIpAddress} -> {context.Request.Path}");
                 context.Response.StatusCode = StatusCodes.Status401Unauthorized;
-                await context.Response.WriteAsync("Unauthorized");
-                return;
+                return context.Response.WriteAsync("Unauthorized");
             }
 
             // 透传客户端标识给后端（等价于 nginx 的 proxy_set_header X-Client-Id）
             context.Request.Headers["X-Client-Id"] = key;
         }
 
-        await _next(context);
+        return _next(context);
     }
 }
