@@ -647,7 +647,81 @@ Command: `powershell -ExecutionPolicy Bypass -File scripts/soak.ps1 -DurationMin
 
 ---
 
-## 10. Conclusions
+## 10. Middleware ablation and call-stack sampling: where a request's cost goes (2026-12-16)
+
+Sections 2 and 9 measured differences between builds. This section measures one build: turn off each configurable middleware in turn to price it, then sample the gateway's call stacks to see which methods consume the time. Reproduce with `scripts/ablation.ps1` and `scripts/profile-cpu.ps1`; artifacts live in `.artifacts/ablation/out/` and `.artifacts/profile/`.
+
+**Measurement-environment warning**: the host was in a slow state during this run — direct backend 46k req/s, control 11.2k req/s, about one third of the section 2 baseline. Absolute throughput is not comparable with sections 2/9; only paired same-round deltas and structural shares are. The ablation `CPU µs/req` is gateway `TotalProcessorTime` delta / requests, includes the 2 s warm-up window (absolute values ~20% high), and is used for same-batch relative comparisons only.
+
+### 10.1 Middleware ablation
+
+Starting from `bench.appsettings.json` (the proxy chain only), each run flips one component's `Enabled` to `false`, restarts the gateway and pairs it with the adjacent control in the same round; 4 rounds × 10 s + 2 s warm-up, round 1 dropped, even rounds reversed. `direct` is the same-moment floor without the gateway: 46,015 req/s; control is 11,202 req/s (gateway ≈ 24% of direct).
+
+| Component disabled | control → variant CPU (µs/req) | 3 paired ΔCPU (µs/req) | Median (share) | RPS change | Reading |
+| --- | --- | --- | --- | --- | --- |
+| no-compression | 507.4 → 488.7 | +8.2 / +40.0 / +7.9 | +8.2 (+1.6%) | +2.6% | small, mostly inside noise |
+| no-correlation | 522.0 → 490.2 | +45.5 / +25.6 / +24.2 | **+25.6 (+4.9%)** | +0.6% | same sign in all 3 rounds, credible |
+| no-security-headers | 514.2 → 488.2 | −2.7 / +29.0 / +51.6 | +29.0 (+5.6%) | +5.3% | direction consistent, magnitude noisy |
+| no-aspx | 529.1 → 507.9 | +0.6 / +5.7 / +57.3 | +5.7 (+1.1%) | +2.8% | noise |
+| no-request-size | 522.6 → 499.2 | −25.3 / +74.8 / +20.8 | +20.8 (+4.0%) | +6.4% | wide spread; possible at best |
+| no-circuit-breaker | 496.2 → 511.3 | −28.9 / −6.7 / −9.9 | −9.9 (−2.0%) | −2.9% | negative is impossible → true cost ≈ 0, noise |
+| no-retry | 497.1 → 455.7 | +46.4 / +38.0 / +39.7 | **+39.7 (+8.0%)** | +3.4% | same sign in all 3 rounds; paid even with zero retries |
+| no-admin | 484.4 → 520.1 | −32.7 / −58.9 / −15.4 | −32.7 (−6.8%) | −2.2% | negative is impossible → true cost ≈ 0, noise |
+| **all-off** | 518.9 → 461.9 | +27.9 / +57.6 / +85.5 | **+57.6 (+11.1%)** | **+9.3%** | all 8 configurable components: ~58 µs/req, ~11% CPU |
+
+How to read it:
+
+- **Noise band is about ±30 µs/req (≈ ±6% of control)**: disabling CircuitBreaker or Admin only skips an early-exit branch, yet their medians came out at −10 and −33 µs/req. Against that yardstick only Retry (+40, all three rounds positive) and CorrelationId (+26, all three positive) stand alone; SecurityHeaders points the right way but its magnitude is not fully trustworthy.
+- Summing the per-scenario medians gives 86 µs, above all-off's 58 µs — per-scenario noise adds up. **Trust the all-off total: the 8 configurable components together cost ~58 µs/req (≈11% CPU), and turning all of them off raises RPS from 11,184 to 12,220 (+9.3%).**
+- Layers the ablation cannot reach: Metrics, RateLimit, CORS, ForwardedHeaders, the exception backstop, YARP and Kestrel. They stay in control and are broken down by sampling in 10.2.
+
+### 10.2 Call-stack sampling (dotnet-trace)
+
+On Windows dotnet-trace has no `cpu-sampling` profile (that is `collect-linux` only), so this uses `dotnet-sampled-thread-time` (~100 Hz thread-stack sampling):
+
+```powershell
+dotnet tool install dotnet-trace --tool-path .artifacts/tools
+powershell -ExecutionPolicy Bypass -File scripts/profile-cpu.ps1
+```
+
+This capture ran 14 s at 12,822 req/s, 307,731 requests, 0 failures. Of 79,576 samples only **4,486 (5.6%) landed on request stacks containing `Gateway.Core`**; the rest are idle thread-pool/timer/IO threads (which is why sample weights must not be read as CPU time). The shares below count **request-path samples** and describe thread-time distribution including waits, not a pure CPU flame graph; `PollGCWorker` and `?!?` are symbolization artifacts when the sampled leaf is in native/inlined code and were folded into their call sites.
+
+**By layer** (attributed to the deepest Gateway middleware on the stack, including BCL calls it makes synchronously):
+
+| Layer | Share of request samples | Notes |
+| --- | --- | --- |
+| Downstream proxy path | **68.5%** | HttpClient/loopback socket I/O 31.3%, runtime/BCL under YARP 33.8%, YARP itself 3.3%, Kestrel pipeline 0.2% |
+| Gateway middleware | **31.4%** | Metrics 5.4%, Retry 4.7%, CorrelationId 4.4%, other Core 4.3%, RateLimit 2.9%, SecurityHeaders 1.6%, CircuitBreaker 1.3%, CORS 0.9%, everything else ≤0.7% |
+
+Worth noting: WAF / JWT / ResponseCache / access log / IP filter / API key / concurrency limit are already `Enabled=false` in the bench config, yet each still accounts for 0.3%–0.6% — "check the flag and `await next`" brings async state-machine and continuation-switch cost, and 20 middleware layers of it are not free.
+
+**Single-method / call-site hot spots**:
+
+| Hot spot | Share of request samples | Notes |
+| --- | --- | --- |
+| socket send 24.5% + receive 3.9% + WSASend 1.4% | **≈30%** | HttpClient→backend socket calls over loopback; the single largest item — at small-packet rates this is the I/O itself |
+| `Monitor.Enter_Slowpath` | 13.7% | Kestrel Pipe write/read locks, DiagnosticSource `Activity.Tags` lock, Retry buffer pool's `ConcurrentBag` lock |
+| PollGC unresolved leaf | 10.1% | symbolization artifact of native/inlined call sites (Stopwatch/TickCount/GC poll etc.) |
+| `Debugger.NotifyOfCrossThreadDependency` | 6.9% | Task/await cross-thread continuation machinery |
+| time APIs, total | ≈12.5% | `TickCount` 5.4% + `Stopwatch.GetTimestamp` 4.0% + `UtcNow` 1.7% + `TickCount64` 1.4%, scattered across Metrics/CorrelationId/CircuitBreaker/Activity |
+| `Activity.Start/Stop` + `ActivityCancellationTokenSource.Rent/ResetTimeout` | ≈4.5% | YARP + HttpClient built-in diagnostics |
+| `CorrelationIdMiddleware.NewRequestId` | **1.0%** | largest single method in our own code (47 samples); with its Stopwatch/formatting calls, the whole middleware is 4.4% |
+| `CircuitBreakerRegistry.GetOrAdd` | 0.3% | every other method in our code is <0.3% |
+
+Two independent paths agree: correlation-id ablation +4.9% CPU vs 4.4% of request samples; retry ablation +8.0% vs 4.7% of samples (same order, same direction). The cross-method error is about ±2 percentage points, enough to support the ranking below.
+
+### 10.3 Conclusions and next steps
+
+- **Middleware is not where "10×" lives**: turning off all 8 configurable components buys only +9.3% throughput / −11% CPU; the remaining ~89% is YARP + HttpClient + loopback socket + runtime + Kestrel. Micro-optimising middleware alone has a single-digit-percent ceiling.
+- Ranked candidates in our own code:
+  1. **`RetryMiddleware`**: pays ~8% CPU even with zero retries; sampling points at `ConcurrentBag` buffer-pool lock contention under 32-way concurrency (RentBuffer/ReturnBuffer path ≈ 3.9% of samples), then the per-request `PrefixBufferStream` wrapper. Try a lock-free bounded pool / thread-local cache, or skip the wrapper where retry semantics allow it.
+  2. **`CorrelationIdMiddleware`**: ~5% CPU; `NewRequestId` does `Interlocked.Increment` (single cache-line cross-core contention) + `Stopwatch.GetTimestamp` + two `TryFormat` calls + a string allocation per request. A thread-local sequence or precomputed prefix could produce the same 32-hex ID far more cheaply.
+  3. **Time and diagnostics**: time APIs total ~12.5%, and Metrics is always on (5.4%) with no config switch; consider reading one coarse timestamp per request and dropping unneeded Activity listeners.
+- Closing the ~4× gap to direct requires less framework work per request (upstream connection reuse / HTTP2 multiplexing, fewer diagnostic listeners, a thinner forwarding path), not more middleware. Nothing in these data supports "10× from middleware micro-optimisation without changing architecture".
+
+---
+
+## 11. Conclusions
 
 - The gateway's **fixed cost is ~1 ms P99**, not a throughput killer; in small-packet/high-rate workloads the
   governance pipeline — not YARP — is the limit.
@@ -682,6 +756,12 @@ Command: `powershell -ExecutionPolicy Bypass -File scripts/soak.ps1 -DurationMin
   cache buffering whole responses — SSE first byte 1530 ms → 1.6 ms and 1 MB downloads +112%, which is a
   streaming defect fix. JWT and access-log mechanism fixes yield ~10–20% throughput or 20–30% less
   CPU/request; JWT HS256, WAF and small-JSON cache hit/miss stay inside noise. See section 9.
+- **Middleware ablation and sampling**: turning off all 8 configurable components saves only ~11% CPU
+  (+9.3% RPS, control 11,184→12,220); individually Retry costs ~8% CPU and CorrelationId ~5%, the rest sits
+  inside the ±30 µs/req noise band. Sampling attributes 68.5% of request thread time to the downstream
+  path (loopback socket I/O 31%, runtime under YARP 34%, YARP itself 3%) and 31% to gateway middleware;
+  the largest single method in our code is `CorrelationIdMiddleware.NewRequestId` (1.0%), and
+  `RetryMiddleware`'s `ConcurrentBag` pool contention is ~3.9%. See section 10.
 - **The 30-minute short soak** served 24.76 million requests with zero failures, no throughput decay and
   10,000 bucket evictions; WorkingSet/handles oscillated with spikes that fell back, and their regression
   slopes only slightly exceeded the ±20 MB/h threshold (t≈2). It shows "no sustained one-way growth" but

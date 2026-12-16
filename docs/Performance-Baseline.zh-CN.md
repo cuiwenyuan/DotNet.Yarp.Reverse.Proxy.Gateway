@@ -598,7 +598,81 @@ HTTP/1.1 升级路径（`GET` + `Upgrade: websocket` + `101 Switching Protocols`
 
 ---
 
-## 10. 结论
+## 10. 中间件消融与调用栈采样：每请求成本拆解（2026-12-16）
+
+第 2/9 节量的是「版本之间的差」。这一节反过来，在同一版本上做两件事：把能关的中间件逐个关掉量成本，再对网关进程做调用栈采样看时间落到哪些方法。`scripts/ablation.ps1` 与 `scripts/profile-cpu.ps1` 可复现，产物在 `.artifacts/ablation/out/` 与 `.artifacts/profile/`。
+
+**测量环境警告**：本轮宿主机处于慢态，直连后端 46k req/s、control 11.2k req/s，约为第 2 节基线的 1/3；绝对吞吐不能与第 2/9 节横比，只看同轮成对差值与结构占比。消融里的 CPU µs/req 是网关进程 `TotalProcessorTime` 增量 / 压测请求数，含 2s 预热（绝对值偏高约 20%），同样只做同批相对比较。
+
+### 10.1 中间件消融
+
+脚本以 `bench.appsettings.json` 为基线（只启用代理链路需要的组件），每次只把一个组件的 `Enabled` 改成 `false` 重启网关，与该轮紧邻的 control 成对比较；4 轮 × 10s + 2s 预热，丢弃第 1 轮，偶数轮反序。`direct` 是同时刻直连压测后端的地板：46,015 req/s，control 为 11,202 req/s（网关约为直连的 24%）。
+
+| 关闭的组件 | control → variant CPU（µs/req） | 3 轮配对 ΔCPU（µs/req） | 中位数（占比） | RPS 变化 | 判读 |
+| --- | --- | --- | --- | --- | --- |
+| no-compression | 507.4 → 488.7 | +8.2 / +40.0 / +7.9 | +8.2（+1.6%） | +2.6% | 小，主要落在噪声内 |
+| no-correlation | 522.0 → 490.2 | +45.5 / +25.6 / +24.2 | **+25.6（+4.9%）** | +0.6% | 3 轮同向，可信 |
+| no-security-headers | 514.2 → 488.2 | −2.7 / +29.0 / +51.6 | +29.0（+5.6%） | +5.3% | 方向可信，幅度受单轮噪声影响 |
+| no-aspx | 529.1 → 507.9 | +0.6 / +5.7 / +57.3 | +5.7（+1.1%） | +2.8% | 噪声 |
+| no-request-size | 522.6 → 499.2 | −25.3 / +74.8 / +20.8 | +20.8（+4.0%） | +6.4% | 波动大，只能算「可能有」 |
+| no-circuit-breaker | 496.2 → 511.3 | −28.9 / −6.7 / −9.9 | −9.9（−2.0%） | −2.9% | 负值不合理 → 真实成本≈0，属噪声 |
+| no-retry | 497.1 → 455.7 | +46.4 / +38.0 / +39.7 | **+39.7（+8.0%）** | +3.4% | 3 轮同向，可信；零重试也有成本 |
+| no-admin | 484.4 → 520.1 | −32.7 / −58.9 / −15.4 | −32.7（−6.8%） | −2.2% | 负值不合理 → 真实成本≈0，属噪声 |
+| **all-off** | 518.9 → 461.9 | +27.9 / +57.6 / +85.5 | **+57.6（+11.1%）** | **+9.3%** | 8 个可关闭组件合计约 58 µs/req、约 11% CPU |
+
+怎么读：
+
+- **噪声带约 ±30 µs/req（约 control 的 ±6%）**：熔断与 Admin 关闭后只剩一次早退，真实成本应接近 0，实测中位数却是 −10 与 −33 µs/req。以此作标尺，单项里只有 Retry（+40，三轮全正）和 CorrelationId（+26，三轮全正）单独站得住；SecurityHeaders 方向一致但幅度不可全信。
+- 逐项中位数相加是 86 µs，高于 all-off 的 58 µs——这是各场景噪声叠加的结果。**总量以 all-off 为准：8 个可关闭组件合计约 58 µs/req（≈11% CPU），全部关掉 RPS 从 11,184 升到 12,220（+9.3%）**。
+- 消融覆盖不到的常开层：Metrics、RateLimit、CORS、ForwardedHeaders、全局异常兜底、YARP 与 Kestrel。它们留在 control 里，由 10.2 的采样拆解。
+
+### 10.2 调用栈采样（dotnet-trace）
+
+Windows 上 dotnet-trace 没有 `cpu-sampling` profile（那是 `collect-linux` 专用），只能用 `dotnet-sampled-thread-time`（约 100Hz 的线程栈采样）：
+
+```powershell
+dotnet tool install dotnet-trace --tool-path .artifacts/tools
+powershell -ExecutionPolicy Bypass -File scripts/profile-cpu.ps1
+```
+
+本次采集 14s：压测 12,822 req/s、307,731 请求、0 失败；79,576 个样本中只有 **4,486 个（5.6%）落在含 `Gateway.Core` 的请求栈上**，其余是空闲线程池/定时器/IO 线程（这也是为什么不能用「样本权重」当 CPU 时间）。以下占比按**请求路径样本数**统计，衡量线程时间分布（含等待），不是纯 CPU 火焰图；`PollGCWorker`、`?!?` 是采样叶落在 native/内联调用上的符号化毛刺，已归并到其调用点。
+
+**按层归因**（按最深一层自研中间件切分，包含它同步调用到的 BCL）：
+
+| 层 | 占请求路径样本 | 说明 |
+| --- | --- | --- |
+| 下游代理链路 | **68.5%** | HttpClient/回环 socket I/O 31.3%、YARP 调到的运行时/BCL 33.8%、YARP 自身 3.3%、Kestrel 管道 0.2% |
+| 自研中间件 | **31.4%** | Metrics 5.4%、Retry 4.7%、CorrelationId 4.4%、其它 Core 4.3%、RateLimit 2.9%、SecurityHeaders 1.6%、CircuitBreaker 1.3%、CORS 0.9%，其余每项 ≤0.7% |
+
+值得单独记一笔：bench 配置里本来就是 `Enabled=false` 的 WAF / JWT / ResponseCache / 访问日志 / IP 过滤 / API Key / 并发上限，每项仍占 0.3%~0.6%——「判断开关然后 `await next`」本身的 async 状态机与续体切栈成本，20 层中间件叠起来并不为零。
+
+**单个方法/调用点热点**：
+
+| 热点 | 占请求样本 | 说明 |
+| --- | --- | --- |
+| socket 发送 24.5% + 接收 3.9% + WSASend 1.4% | **≈30%** | 回环上 HttpClient→后端的 socket 调用，最大单项；小包高频下就是 I/O 本身 |
+| `Monitor.Enter_Slowpath` | 13.7% | Kestrel Pipe 写/读锁、DiagnosticSource `Activity.Tags` 锁、Retry 缓冲池的 `ConcurrentBag` 锁 |
+| PollGC 未解析叶 | 10.1% | native/内联调用点（Stopwatch/TickCount/GC poll 等）的符号化毛刺 |
+| `Debugger.NotifyOfCrossThreadDependency` | 6.9% | Task/await 跨线程续体机制 |
+| 时间 API 合计 | ≈12.5% | `TickCount` 5.4% + `Stopwatch.GetTimestamp` 4.0% + `UtcNow` 1.7% + `TickCount64` 1.4%，分散在 Metrics/CorrelationId/CircuitBreaker/Activity |
+| `Activity.Start/Stop` + `ActivityCancellationTokenSource.Rent/ResetTimeout` | ≈4.5% | YARP + HttpClient 自带 diagnostics |
+| `CorrelationIdMiddleware.NewRequestId` | **1.0%** | 自研代码里最大的单方法（47 样本）；连同其 Stopwatch/格式化调用，整个中间件 4.4% |
+| `CircuitBreakerRegistry.GetOrAdd` | 0.3% | 其余自研方法均 <0.3% |
+
+两条独立路径能互相印证：CorrelationId 消融为 +4.9% CPU，采样为 4.4% 请求样本；Retry 消融为 +8.0%，采样为 4.7%（同量级、同方向）。误差约 ±2 个百分点，但足以支撑下面的排序。
+
+### 10.3 结论与下一步
+
+- **中间件不是「10 倍」所在**：把 8 个可关闭组件全关也只有 +9.3% 吞吐 / −11% CPU；剩余约 89% 在 YARP + HttpClient + 回环 socket + 运行时 + Kestrel。只做中间件微优化，天花板是个位数百分比。
+- 自研代码里值得继续动的排序：
+  1. **`RetryMiddleware`**：零重试时仍付约 8% CPU；采样指向 `ConcurrentBag` 缓冲池在 32 并发下的锁争用（RentBuffer/ReturnBuffer 路径约 3.9% 样本），其次是每请求一次 `PrefixBufferStream` 包装。可试无锁有界池/线程本地缓存，或在不影响重试语义时少包一层。
+  2. **`CorrelationIdMiddleware`**：约 5% CPU；`NewRequestId` 每次 `Interlocked.Increment`（单缓存行跨核争用）+ `Stopwatch.GetTimestamp` + 两次 `TryFormat` + 字符串分配。可试线程本地序号、预生成前缀等更便宜的 32 位十六进制 ID。
+  3. **时间与 diagnostics**：时间 API 合计约 12.5%，Metrics 常开（5.4%）且无法通过配置关闭；可评估请求内复用一次时间戳、关闭不需要的 Activity 监听。
+- 要逼近直连（约 4 倍差距），下一步不是再加中间件，而是减少每请求的框架工作：复用上游连接/HTTP2 多路复用、跳过诊断监听、评估更薄的转发实现。现有数据不支持「不改架构靠中间件微优化获得 10 倍」。
+
+---
+
+## 11. 结论
 
 - 网关的**固定成本约 1 ms**（P99 增量），不是吞吐杀手；小包高频场景下吞吐受限于治理管线而非 YARP。
 - 默认配置里真正该改的两处已改：**体日志默认关**、**压缩加阈值**。
@@ -613,6 +687,7 @@ HTTP/1.1 升级路径（`GET` + `Upgrade: websocket` + `101 Switching Protocols`
 - **`IncludePathLabels` 曾是真缺陷**：无上限时 100 万前缀 → `/metrics` 42.84 MB / 抓取 150 秒；加 `MaxPathLabels=1000` 后标签稳定 1002 个、抓取 0.07 MB / 300 ms，超出的请求归入 `path="other"` 且总量不丢。
 - **gRPC 不需要新 NuGet 就能验证**：一元调用网关是直连的 34.9%、每 RPC 多 0.557 ms；单条 h2 连接承载 32 路并发达到 32 连接的 97.6%；流式与 1MB 大消息都没被整段缓冲；`grpc-status` 与 trailers-only 错误路径原样透传。真正容易出错的是上游 `HttpRequest.Version=2` 与入口 `Protocols=Http2` 两处配置。
 - **开启功能的路径没有“10 倍吞吐”**：唯一数量级差异是旧版缓存开启时整段缓冲——SSE 首包 1530ms → 1.6ms、1MB 下载 +112%；这是流式缺陷修复。JWT/访问日志的机制修复带来约 10%–20% 吞吐或 20%–30% CPU/请求改善；JWT HS256、WAF、缓存命中/未命中小 JSON 在噪声内。详见第 9 节。
+- **中间件消融与采样拆解**：8 个可关闭组件全关也只省约 11% CPU（+9.3% RPS，control 11,184→12,220）；单项里 Retry 固定成本约 8% CPU、CorrelationId 约 5%，其余在 ±30 µs/req 噪声内。采样显示请求线程时间 68.5% 在下游（回环 socket I/O 31%、YARP 调用的运行时 34%、YARP 自身 3%），自研中间件合计 31%；自研最大单方法是 `CorrelationIdMiddleware.NewRequestId`（1.0%），`RetryMiddleware` 的 `ConcurrentBag` 池争用约 3.9%。详见第 10 节。
 - **30 分钟短 soak**：2476 万请求零失败、吞吐无衰减、分桶回收 10000 个；WS/句柄呈尖峰回落式震荡，线性斜率略高于 ±20MB/h 门槛（t≈2），只能判定“无持续单向增长”，不能替代环境稳定时的 4 小时复测；WAF 淘汰与审计追加写由单测覆盖、未包含在该 soak 配置中。
 
 ---
