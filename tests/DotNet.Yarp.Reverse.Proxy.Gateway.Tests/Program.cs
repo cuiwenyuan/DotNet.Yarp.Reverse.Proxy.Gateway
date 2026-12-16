@@ -1,4 +1,4 @@
-using System.Diagnostics;
+﻿using System.Diagnostics;
 using System.IO.Compression;
 using System.Net;
 using System.Security.Cryptography;
@@ -99,8 +99,10 @@ internal static class Program
         await Run("日志：Error 保留 message、链路标签与异常且落在 Error 级别", TestGatewayLoggerErrorKeepsContextAndException);
         await Run("安全头：OnStarting 阶段附加且不覆盖上游同名头", TestSecurityHeadersOnStarting);
         await Run("重试：缓冲流池化复用且跨请求无状态残留", TestRetryPoolReuseIsolation);
+        await Run("重试：并发请求共享缓冲池时互不串流", TestRetryPoolParallelIsolation);
         await Run("指标：单调时间戳统计耗时并维持并发计数", TestMetricsMiddlewareTiming);
         await Run("链路 ID：进程内生成 32 位十六进制且不复用、入站校验与清理", TestCorrelationIdGeneration);
+        await Run("链路 ID：多线程并发生成不重复", TestCorrelationIdConcurrentUnique);
         await Run("熔断器：Closed 快路径不放宽阈值计数与打开语义", TestCircuitBreakerFastPath);
         await Run("热重载闸门：ReverseProxy 配置副本可热替换并移除旧路由", TestGatedReverseProxyConfiguration);
         await Run("热重载闸门：校验与应用同一份文本，非法配置不更新 ReverseProxy", TestHotReloadGatesReverseProxy);
@@ -2644,6 +2646,95 @@ internal static class Program
         Equal(0L, snapshot.InFlight, "请求结束后并发计数应归零");
         Equal(1L, snapshot.StatusCodes[200], "状态码应计入 200");
         Check(snapshot.TotalDurationMs >= 15, "单调时间戳换算的耗时应反映真实请求时长: " + snapshot.TotalDurationMs);
+    }
+
+    private static async Task TestRetryPoolParallelIsolation()
+    {
+        var options = new RetryOptions
+        {
+            Enabled = true,
+            MaxRetries = 1,
+            RetryOnConnectionError = true,
+            RetryableStatusCodes = new[] { 502, 504 }
+        };
+        // 共享同一个中间件实例，32 路并发且在请求中间强制线程切换（Task.Yield），
+        // 让租用与归还在不同线程上发生，压测 TLS 槽 + 共享池的并发正确性。
+        var middleware = new RetryMiddleware(async c =>
+        {
+            var tag = c.Request.Headers["X-Case"].ToString();
+            if (tag.StartsWith("retry-", StringComparison.Ordinal))
+            {
+                if (c.Items["second"] is null)
+                {
+                    c.Items["second"] = true;
+                    c.Response.StatusCode = StatusCodes.Status502BadGateway;
+                    await c.Response.Body.WriteAsync(Encoding.UTF8.GetBytes("bad-prefix"));
+                    await Task.Yield();
+                    return;
+                }
+                c.Response.StatusCode = StatusCodes.Status200OK;
+                await Task.Yield();
+                await c.Response.Body.WriteAsync(Encoding.UTF8.GetBytes("ok-" + tag));
+                return;
+            }
+            c.Response.StatusCode = StatusCodes.Status200OK;
+            await Task.Yield();
+            await c.Response.Body.WriteAsync(Encoding.UTF8.GetBytes("plain-" + tag));
+        }, options);
+
+        var tasks = new Task[32];
+        for (var worker = 0; worker < tasks.Length; worker++)
+        {
+            var w = worker;
+            tasks[w] = Task.Run(async () =>
+            {
+                for (var i = 0; i < 20; i++)
+                {
+                    var tag = ((w + i) % 2 == 0 ? "retry-" : "plain-") + w + "-" + i;
+                    var sink = new MemoryStream();
+                    var ctx = new DefaultHttpContext();
+                    ctx.Features.Set<IHttpResponseBodyFeature>(new StreamResponseBodyFeature(sink));
+                    ctx.Request.Method = "GET";
+                    ctx.Request.Headers["X-Case"] = tag;
+                    await middleware.Invoke(ctx);
+                    var expected = tag.StartsWith("retry-", StringComparison.Ordinal) ? "ok-" + tag : "plain-" + tag;
+                    Equal(expected, Encoding.UTF8.GetString(sink.ToArray()), "并发请求输出不得混入其它请求的前缀: " + tag);
+                }
+            });
+        }
+        await Task.WhenAll(tasks);
+    }
+
+    private static async Task TestCorrelationIdConcurrentUnique()
+    {
+        var middleware = new CorrelationIdMiddleware(_ => Task.CompletedTask,
+            new CorrelationIdOptions { Enabled = true });
+        var results = new string[8 * 200];
+        var tasks = new Task[8];
+        for (var t = 0; t < tasks.Length; t++)
+        {
+            var worker = t;
+            tasks[t] = Task.Run(async () =>
+            {
+                for (var i = 0; i < 200; i++)
+                {
+                    var ctx = NewContext("/corr-par");
+                    await middleware.Invoke(ctx);
+                    var id = ctx.Response.Headers["X-Request-ID"].ToString();
+                    Equal(32, id.Length, "并发生成的链路 ID 应为 32 位");
+                    foreach (var ch in id)
+                    {
+                        Check((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f'),
+                            "并发生成的 ID 只应包含小写十六进制字符");
+                    }
+                    results[worker * 200 + i] = id;
+                }
+            });
+        }
+        await Task.WhenAll(tasks);
+        var unique = new HashSet<string>(results, StringComparer.Ordinal);
+        Equal(results.Length, unique.Count, "多线程并发生成的链路 ID 不得重复");
+        Check(CorrelationContext.RequestId is null, "并发请求结束后必须清理 AsyncLocal 中的链路 ID");
     }
 
     private static async Task TestCorrelationIdGeneration()

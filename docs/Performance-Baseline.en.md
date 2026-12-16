@@ -721,7 +721,59 @@ Two independent paths agree: correlation-id ablation +4.9% CPU vs 4.4% of reques
 
 ---
 
-## 11. Conclusions
+## 11. Hot-path micro-optimizations and re-check (2026-12-16)
+
+Section 10 ranked the candidates; this section implements the first two, re-measures them, and records why the third is left alone. The test suite grows from 74 to **76** cases (two new concurrency cases: pooled retry buffers must not leak state across parallel requests, and per-thread correlation IDs must stay unique).
+
+### 11.1 Changes
+
+- **`RetryMiddleware` buffer pool and pass-through path**
+  - The buffer pool moves from `ConcurrentBag` to a **per-thread lock-free slot plus a bounded shared pool (≤64) as fallback**. Cross-thread `TryTake` on `ConcurrentBag` takes a `Monitor`, which was the 3.9% lock hot spot in the trace; rent/return now usually hits the thread-local slot with no atomics and no lock, and only falls back to the shared pool when the returning thread differs.
+  - `PrefixBufferStream.WriteAsync` no longer goes through an `async ValueTask` state machine on the pass-through path; it forwards directly to `_inner.WriteAsync`. `FlushAsync` and `FlushToInnerAsync` gained synchronous fast paths as well. A typical 200 response now pays one inlined call.
+- **`CorrelationIdMiddleware` ID generation**
+  - Removed the per-request global `Interlocked.Increment` (all cores contending on one cache line at 32 concurrency), `Stopwatch.GetTimestamp` and two `TryFormat` calls. Each thread lazily obtains a process-unique `workerId`, the request sequence increments thread-locally, the pair is packed into 128 bits, mixed bijectively with SplitMix64, and written as 32 lowercase hex chars via a lookup loop.
+  - Still 32 hex characters and unique within the process; a new 8-thread × 200 concurrent case covers the thread-local state.
+- **Item 3 (timestamp reuse / Activity) evaluated and left unchanged**
+  - The only remaining timestamp reads in our own request path are two `Stopwatch.GetTimestamp` calls in Metrics and `TickCount64` in rate limit / circuit breaker; each is tens of nanoseconds. Sharing one timestamp through a request feature or `Items` would cost an allocation/lookup of the same order as the timestamp saved.
+  - `Activity` instances come from the Kestrel, `HttpClient` and YARP diagnostics pipeline, not our code; disabling them would sacrifice observability and rely on runtime internals for a gain that does not justify the regression risk.
+
+### 11.2 Isolated microbenchmark (same process vs `e0a16d7`)
+
+A temporary console harness calls each middleware directly (fresh `DefaultHttpContext` per request, handler writes 25 bytes to `Stream.Null`, 50k iterations × 2 interleaved rounds; the empty-middleware baseline of 0.4–0.6 µs is `HttpContext`/feature allocation and is subtracted):
+
+| Path | Old overhead (minus noop) | New overhead (minus noop) | 8-thread CPU (old → new) |
+| --- | --- | --- | --- |
+| Retry (200 pass-through) | ≈1.33–1.42 µs/call | ≈1.04–1.19 µs/call (~−15% to −20%) | 2.5 → 2.3 µs/op |
+| CorrelationId | ≈1.09–1.70 µs/call | ≈0.76–1.13 µs/call (~−25% to −30%) | 2.5 → 1.4 µs/op |
+
+CorrelationId drops most under concurrency, matching the removal of the global atomic sequence and its cache-line bouncing. Retry saves little on one thread but loses the pool contention. Both remain microsecond-scale — a few tenths of a percent of the ~300 µs CPU a request costs on this host.
+
+### 11.3 End-to-end re-check
+
+**Old `e0a16d7` vs current build** (`scripts/feature-ab.ps1 -OldRef e0a16d7 -Only control -Rounds 5 -Duration 15 -Warmup 2`, 32 concurrent small JSON, round 1 dropped):
+
+| Metric | old | new | Delta |
+| --- | --- | --- | --- |
+| RPS | 32,006 | 32,141 | +0.4% |
+| Gateway CPU µs/req | 302.3 | 301.9 | −0.1% |
+| P50 / P99 ms | 0.89 / 2.47 | 0.89 / 2.50 | within noise |
+
+**Single-component ablation on the current build** (3 rounds × 10s, paired per round, round 1 dropped):
+
+| Disabled component | Before (section 10) | After (this run) |
+| --- | --- | --- |
+| no-correlation median ΔCPU | +25.6 µs/req (+4.9%) | −6.4 µs/req (−1.9%, inside noise) |
+| no-retry median ΔCPU | +39.7 µs/req (+8.0%) | −10.8 µs/req (−3.1%, inside noise) |
+
+Reading:
+
+- End-to-end A/B **cannot resolve** these changes: expected saving is a few tenths of a microsecond per request (~0.1–0.2% CPU), far below the host's ±3–8% round-to-round drift. A 3-round trial once showed −4.1% CPU, but extending to 5 rounds moved it to −0.1% — that was noise.
+- This also qualifies section 10: that ablation ran while the host was throttled (control 11k req/s) and its ±30 µs noise band was the same magnitude as the effects, so the 8%/5% Retry/CorrelationId figures are **upper bounds**, not precise values; the 1–2 µs increments from the microbenchmark are their real scale. The sampling split (~30% middleware thread time, ~70% downstream) remains directionally valid.
+- **The conclusion stands**: these are sub-single-digit-percent micro-optimizations and do not change "middleware is not where 10× lives". Going further means attacking per-request downstream fixed cost (upstream connection reuse/HTTP2, less framework/diagnostics work, a thinner forwarding implementation), not more nanosecond-shaving inside middleware.
+
+---
+
+## 12. Conclusions
 
 - The gateway's **fixed cost is ~1 ms P99**, not a throughput killer; in small-packet/high-rate workloads the
   governance pipeline — not YARP — is the limit.
@@ -756,12 +808,15 @@ Two independent paths agree: correlation-id ablation +4.9% CPU vs 4.4% of reques
   cache buffering whole responses — SSE first byte 1530 ms → 1.6 ms and 1 MB downloads +112%, which is a
   streaming defect fix. JWT and access-log mechanism fixes yield ~10–20% throughput or 20–30% less
   CPU/request; JWT HS256, WAF and small-JSON cache hit/miss stay inside noise. See section 9.
-- **Middleware ablation and sampling**: turning off all 8 configurable components saves only ~11% CPU
-  (+9.3% RPS, control 11,184→12,220); individually Retry costs ~8% CPU and CorrelationId ~5%, the rest sits
-  inside the ±30 µs/req noise band. Sampling attributes 68.5% of request thread time to the downstream
-  path (loopback socket I/O 31%, runtime under YARP 34%, YARP itself 3%) and 31% to gateway middleware;
-  the largest single method in our code is `CorrelationIdMiddleware.NewRequestId` (1.0%), and
-  `RetryMiddleware`'s `ConcurrentBag` pool contention is ~3.9%. See section 10.
+- **Middleware ablation and sampling**: sampling attributes 68.5% of request thread time to the downstream
+  path (loopback socket I/O 31%, runtime under YARP 34%, YARP itself 3%) and 31% to gateway middleware.
+  Under the throttled host, turning off all 8 configurable components looked like ~11% CPU, but its
+  ±30 µs noise band was the same size as the effects, so treat it as an upper bound. Retry's buffer pool
+  (thread-local slot + shared fallback, no state machine on pass-through) and CorrelationId generation
+  (thread-local sequence, no global atomic) were then optimized: isolated microbenchmarks drop ~15–30%
+  each, a 5-round end-to-end A/B shows −0.1% CPU (+0.4% RPS, within noise), and their ablation costs fall
+  into the noise band. Micro-optimization does not change "middleware is not where 10× lives". See
+  sections 10 and 11.
 - **The 30-minute short soak** served 24.76 million requests with zero failures, no throughput decay and
   10,000 bucket evictions; WorkingSet/handles oscillated with spikes that fell back, and their regression
   slopes only slightly exceeded the ±20 MB/h threshold (t≈2). It shows "no sustained one-way growth" but

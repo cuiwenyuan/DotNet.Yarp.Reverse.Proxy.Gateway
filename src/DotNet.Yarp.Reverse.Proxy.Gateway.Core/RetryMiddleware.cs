@@ -1,5 +1,4 @@
-using System.Collections.Concurrent;
-using System.Runtime.ExceptionServices;
+﻿using System.Runtime.ExceptionServices;
 using Microsoft.AspNetCore.Http;
 
 namespace DotNet.Yarp.Reverse.Proxy.Gateway.Core;
@@ -32,11 +31,15 @@ public class RetryMiddleware
     /// </summary>
     private const Int32 MaxBufferBytes = 64 * 1024;
 
-    /// <summary>缓冲流对象池上限：避免高并发下无界保留对象（每个对象最多持有 64KB 缓冲）。</summary>
+    /// <summary>共享缓冲流池上限：避免高并发下无界保留对象（每个对象最多持有 64KB 缓冲）。</summary>
     private const Int32 MaxPooledBuffers = 64;
 
-    private static readonly ConcurrentBag<PrefixBufferStream> BufferPool = new();
-    private static Int32 _pooledCount;
+    // 混合池：每线程一个无锁槽（绝大多数租/还命中这里，零原子操作、零锁），
+    // 槽满时才落到共享池兜底。此前用 ConcurrentBag，高并发下跨线程 TryTake 需要抢锁，
+    // 采样显示 Rent/Return 的 Monitor 争用占了约 4% 请求样本。
+    [ThreadStatic] private static PrefixBufferStream? t_fastBuffer;
+    private static readonly Object SharedPoolGate = new();
+    private static readonly Stack<PrefixBufferStream> SharedPool = new(MaxPooledBuffers);
 
     private readonly RequestDelegate _next;
     private readonly RetryOptions _options;
@@ -158,9 +161,20 @@ public class RetryMiddleware
 
     private PrefixBufferStream RentBuffer(Stream inner, HttpContext context)
     {
-        while (BufferPool.TryTake(out var pooled))
+        var pooled = t_fastBuffer;
+        if (pooled is not null)
         {
-            Interlocked.Decrement(ref _pooledCount);
+            t_fastBuffer = null;
+        }
+        else
+        {
+            lock (SharedPoolGate)
+            {
+                if (SharedPool.Count > 0) pooled = SharedPool.Pop();
+            }
+        }
+        if (pooled is not null)
+        {
             pooled.Initialize(inner, this, context);
             return pooled;
         }
@@ -170,13 +184,14 @@ public class RetryMiddleware
     private static void ReturnBuffer(PrefixBufferStream buffer)
     {
         buffer.Detach();
-        if (Interlocked.Increment(ref _pooledCount) <= MaxPooledBuffers)
+        if (t_fastBuffer is null)
         {
-            BufferPool.Add(buffer);
+            t_fastBuffer = buffer;
+            return;
         }
-        else
+        lock (SharedPoolGate)
         {
-            Interlocked.Decrement(ref _pooledCount);
+            if (SharedPool.Count < MaxPooledBuffers) SharedPool.Push(buffer);
         }
     }
 
@@ -254,11 +269,15 @@ internal sealed class PrefixBufferStream : Stream
         _modeDecided = false;
     }
 
-    /// <summary>成功路径收尾：把还没吐出去的前缀写出去。</summary>
-    public async Task FlushToInnerAsync()
+    /// <summary>成功路径收尾：把还没吐出去的前缀写出去。直通/空缓冲走同步快路径，不建状态机。</summary>
+    public ValueTask FlushToInnerAsync()
     {
-        if (_passthrough || _buffer.Length == 0) return;
+        if (_passthrough || _buffer.Length == 0) return default;
+        return new ValueTask(FlushToInnerCoreAsync());
+    }
 
+    private async Task FlushToInnerCoreAsync()
+    {
         _buffer.Position = 0;
         await _buffer.CopyToAsync(_inner);
         _buffer.SetLength(0);
@@ -305,21 +324,28 @@ internal sealed class PrefixBufferStream : Stream
         set => throw new NotSupportedException();
     }
 
-    public override async ValueTask WriteAsync(ReadOnlyMemory<Byte> buffer, CancellationToken cancellationToken = default)
+    public override ValueTask WriteAsync(ReadOnlyMemory<Byte> buffer, CancellationToken cancellationToken = default)
     {
-        EnsureMode();
+        if (!_modeDecided) EnsureMode();
 
         if (!_passthrough)
         {
             if (_buffer.Length + buffer.Length <= _limit)
             {
                 _buffer.Write(buffer.Span);
-                return;
+                return default;
             }
             // 超过前缀上限：说明这不是错误页而是正常的大响应，立刻转直通，别再攒。
-            await SwitchToPassthroughAsync(cancellationToken);
+            return SwitchAndWriteAsync(buffer, cancellationToken);
         }
 
+        // 200 等不可重试响应：直接转发，不经过 async 状态机，也不额外 await 一层。
+        return _inner.WriteAsync(buffer, cancellationToken);
+    }
+
+    private async ValueTask SwitchAndWriteAsync(ReadOnlyMemory<Byte> buffer, CancellationToken cancellationToken)
+    {
+        await SwitchToPassthroughAsync(cancellationToken);
         await _inner.WriteAsync(buffer, cancellationToken);
     }
 
@@ -331,7 +357,13 @@ internal sealed class PrefixBufferStream : Stream
 
     public override void Flush() => FlushAsync(default).GetAwaiter().GetResult();
 
-    public override async Task FlushAsync(CancellationToken cancellationToken)
+    public override Task FlushAsync(CancellationToken cancellationToken)
+    {
+        if (_passthrough) return _inner.FlushAsync(cancellationToken);
+        return SwitchAndFlushAsync(cancellationToken);
+    }
+
+    private async Task SwitchAndFlushAsync(CancellationToken cancellationToken)
     {
         // 下游显式 Flush = 它要让客户端先看到已产生的数据（SSE/分块推送/流式下载）。
         // 继续攒缓冲就等于把流式响应变成"整段响应"，因此这里必须转直通。

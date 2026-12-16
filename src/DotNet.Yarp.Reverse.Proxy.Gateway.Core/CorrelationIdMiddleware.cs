@@ -1,4 +1,4 @@
-using System.Diagnostics;
+﻿using System.Runtime.CompilerServices;
 using Microsoft.AspNetCore.Http;
 
 namespace DotNet.Yarp.Reverse.Proxy.Gateway.Core;
@@ -42,10 +42,13 @@ public class CorrelationIdMiddleware
     private readonly CorrelationIdOptions _options;
     private readonly string _headerName;
 
-    // 进程内单调序号 + 随机种子混合：无需每次请求进入 Guid 的系统随机源，
-    // 也不再走 Guid.ToString 的格式化路径；仍然是 32 位十六进制（与旧版 N 格式同形）。
-    private static long _sequence;
-    private static readonly ulong ProcessSeed = (ulong)Random.Shared.NextInt64();
+    // 每线程独立序号（线程内自增，无 Interlocked、无跨核缓存行争用）+ 进程内唯一线程编号。
+    // 二者拼成 128 位后分别过 SplitMix64 双射，保证同进程内不重复；仍是 32 位十六进制（与旧版 N 格式同形）。
+    [ThreadStatic] private static Int32 t_workerId;
+    [ThreadStatic] private static UInt64 t_sequence;
+    private static Int32 _nextWorkerId;
+    private static readonly UInt64 ProcessSeed = (UInt64)Random.Shared.NextInt64();
+    private const String HexDigits = "0123456789abcdef";
 
     public CorrelationIdMiddleware(RequestDelegate next, CorrelationIdOptions options)
     {
@@ -95,21 +98,32 @@ public class CorrelationIdMiddleware
     }
 
     /// <summary>
-    /// 生成 32 位十六进制链路 ID（堆分配只剩最终 string；旧实现每请求一次 Guid 随机源 + 格式化）。
-    /// 序号在进程内单调递增，经 SplitMix64 混合后保证低 64 位不重复，再混入时间戳与随机种子；
+    /// 生成 32 位十六进制链路 ID（堆分配只剩最终 string）。
+    /// 每线程一个唯一 workerId，线程内序号自增，二者做双射混合后不重复；
     /// 不用于鉴权，只用于日志串联/排障，因此不追求密码学随机性。
     /// </summary>
     private static string NewRequestId()
     {
-        var sequence = (ulong)Interlocked.Increment(ref _sequence);
-        var timestamp = (ulong)Stopwatch.GetTimestamp();
-        var high = Mix(sequence ^ ProcessSeed);
-        var low = Mix(timestamp + ProcessSeed * 0x9E3779B97F4A7C15UL);
+        var workerId = t_workerId;
+        if (workerId == 0) workerId = t_workerId = Interlocked.Increment(ref _nextWorkerId);
+        var sequence = ++t_sequence;
+        var high = Mix((((UInt64)(UInt32)workerId << 32) | (sequence >> 32)) ^ ProcessSeed);
+        var low = Mix(sequence ^ (ProcessSeed * 0x9E3779B97F4A7C15UL));
 
         Span<char> chars = stackalloc char[32];
-        high.TryFormat(chars[..16], out _, "x16");
-        low.TryFormat(chars[16..], out _, "x16");
+        WriteHex(chars[..16], high);
+        WriteHex(chars[16..], low);
         return new string(chars);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void WriteHex(Span<char> destination, UInt64 value)
+    {
+        for (var i = 15; i >= 0; i--)
+        {
+            destination[i] = HexDigits[(Int32)(value & 0xF)];
+            value >>= 4;
+        }
     }
 
     private static ulong Mix(ulong z)
