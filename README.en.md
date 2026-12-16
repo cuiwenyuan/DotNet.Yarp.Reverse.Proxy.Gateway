@@ -320,6 +320,7 @@ DotNet.Yarp.Reverse.Proxy.Gateway/   # Repo root (local work dir may be named Do
 │   ├── feature-ab.ps1                    # Feature-path A/B: cache/JWT/WAF/access-log on, old vs new builds
 │   ├── ablation.ps1                      # Middleware ablation: disable each optional component and price its CPU
 │   ├── upstream-ab.ps1                   # Upstream transport A/B: HTTP/1.1 vs h2c multiplexing, interleaved
+│   ├── transport-ab.ps1                  # Transport A/B: ingress h2c / upstream h2c / dual-hop h2c and HttpClient config
 │   ├── profile-cpu.ps1                   # dotnet-trace sampling: attribute request thread time to middleware
 │   ├── soak.ps1                          # Soak test: samples memory/handles/bucket eviction
 │   ├── tls-benchmark.ps1                 # TLS / HTTP2 benchmark: self-signed cert, dual endpoints, CPU too

@@ -399,8 +399,10 @@ internal sealed class BenchOptions
     public Int32 QueryPool { get; private set; }
     /// <summary>在 URL 第一段插入循环变化的前缀（0=不加），用于逼出 Metrics 的 path label 表增长。</summary>
     public Int32 PathPool { get; private set; }
-    /// <summary>强制 HTTP/2（严格协商，失败即报错，不静默降级到 1.1）。需配 https URL。</summary>
+    /// <summary>强制 HTTP/2（严格协商，失败即报错，不静默降级到 1.1）。需配 https URL 或 --h2c。</summary>
     public Boolean UseHttp2 { get; private set; }
+    /// <summary>明文 HTTP/2 prior-knowledge（h2c）：允许 --http2 指向 http:// 地址，仅用于本机/可信回环压测。</summary>
+    public Boolean AllowH2c { get; private set; }
     /// <summary>跳过证书链校验，用于自签名证书的 TLS 压测（握手与加解密仍全程执行）。</summary>
     public Boolean Insecure { get; private set; }
     /// <summary>连接数上限（0=等于并发）。h2 下设为 1 可测"单连接多路复用"。</summary>
@@ -455,6 +457,10 @@ internal sealed class BenchOptions
                 case "--query-pool" when value is not null: options.QueryPool = Math.Max(0, Int32.Parse(value)); i++; break;
                 case "--path-pool" when value is not null: options.PathPool = Math.Max(0, Int32.Parse(value)); i++; break;
                 case "--http2": options.UseHttp2 = true; break;
+                case "--h2c":
+                    options.UseHttp2 = true;
+                    options.AllowH2c = true;
+                    break;
                 case "--insecure": options.Insecure = true; break;
                 case "--connections" when value is not null: options.Connections = Math.Max(1, Int32.Parse(value)); i++; break;
                 case "--ws-size" when value is not null: options.WsMessageSize = Math.Clamp(Int32.Parse(value), 1, 1024 * 1024); i++; break;
@@ -504,12 +510,13 @@ internal sealed class BenchOptions
             return null;
         }
         if (options.UseHttp2 && options.Mode != "grpc"
+            && !options.AllowH2c
             && !options.Url.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
         {
-            // Kestrel 只在 TLS 上通过 ALPN 协商 h2；明文要走 h2 只能是 h2c（prior knowledge），
-            // 而那是 gRPC 场景，由 --mode grpc / 显式 --http2 明确表达。这里仍然拦住
-            // "http:// + --http2" 的普通 HTTP 压测，免得把连接失败当成慢。
-            Console.Error.WriteLine("--http2 需要 https:// 地址（明文走 h2 只支持 --mode grpc 的 h2c 端点）。");
+            // Kestrel 默认只在 TLS 上通过 ALPN 协商 h2；明文 HTTP/2 必须是显式 --h2c 的
+            // prior-knowledge，否则会被降成 1.1，拿到的数字会冒充 h2 结果。
+            // 这里拦住未声明的 "http:// + --http2"，避免把连接失败当成慢。
+            Console.Error.WriteLine("--http2 需要 https:// 地址；本机/可信回环的明文 HTTP/2 请显式使用 --h2c。");
             return null;
         }
         return options;
@@ -532,6 +539,7 @@ internal sealed class BenchOptions
           --path-pool <n>     在 URL 第一段前插入循环前缀（制造 n 个不同 path label，逼出指标表增长）
           --xff-base <n>      XFF 序号偏移，两段负载用不同 base 可验证"上一批 IP 的桶会被空闲回收"
           --http2             强制 HTTP/2（严格协商，失败即报错而不是静默降级）。需配 https:// 地址
+          --h2c               明文 HTTP/2 prior-knowledge（仅本机/可信回环）：允许 --http2 走 http:// 地址
           --insecure          跳过证书链校验，用于自签名证书的 TLS 压测（握手与加解密照跑）
           --connections <n>   连接数上限（默认等于 --concurrency）。h2 下设为 1 可测"单连接多路复用"
           --ws-size <n>       ws 模式每帧载荷字节数，默认 64

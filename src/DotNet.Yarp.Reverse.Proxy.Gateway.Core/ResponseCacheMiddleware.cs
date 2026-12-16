@@ -62,10 +62,15 @@ public class ResponseCacheMiddleware
         _metrics = metrics;
     }
 
-    // 关闭/不可缓存是最常见情况：同步透传，直接返回下游 Task。
+    // 关闭时直接同步透传，不做任何治理计数（关闭态不应承担每请求开销）。
     public Task Invoke(HttpContext context)
     {
-        if (!_options.Enabled || !IsCacheableRequest(context))
+        if (!_options.Enabled)
+        {
+            return _next(context);
+        }
+
+        if (!IsCacheableRequest(context))
         {
             _metrics?.RecordCacheBypass();
             return _next(context);

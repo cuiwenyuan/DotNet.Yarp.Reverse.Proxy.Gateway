@@ -864,7 +864,47 @@ Phase 2 averaged 13,668 req/s, 6.5% below phase 1, but this is not gateway decay
 
 ---
 
-## 14. Conclusions
+## 14. Transport A/B: ingress h2c and dual-hop HTTP/2 multiplexing (2026-12-16)
+
+Section 12 only verified upstream h2c (client → gateway stayed HTTP/1.1). This section fills in the first round of route A/B:
+
+- **Ingress h2c**: `GatewayBench` gained `--h2c` (cleartext HTTP/2 prior-knowledge, loopback/trusted benchmarking only). Every sample validates the negotiated `httpVersion` and `errors=0`, so a fallback to 1.1 can never be passed off as h2.
+- **Unified ingress endpoints**: on top of `scripts/bench.appsettings.json`, the gateway gets Kestrel endpoints 8080 (HTTP/1.1, control) and 8082 (`Protocols=Http2`); all other governance settings are unchanged.
+- **Upstream h2c / HttpClient config**: variant-only configuration, no product or default behavior change. New `scripts/transport-ab.ps1`: 6 variants, 5 rounds, 8 s + 2 s warm-up each, 32 concurrency, round 1 dropped, variant order rotated per round, gateway restarted for every sample, gateway process CPU µs/req recorded; artifacts under `.artifacts/transport-ab/out/`.
+
+### 14.1 Results
+
+| Variant | Ingress / upstream | RPS | ΔRPS | P50 / P99 ms | CPU µs/req | ΔCPU |
+| --- | --- | --- | --- | --- | --- | --- |
+| `h1` (control) | 1.1 / 1.1 | 30,606 | — | 0.95 / 2.68 | 346.4 | — |
+| `upstream-h2c` | 1.1 / h2c | 32,729 | +6.9% | 0.87 / 2.68 | 332.3 | −4.0% |
+| `entry-h2c-32` | h2c (32 connections) / 1.1 | 33,011 | +7.9% | 0.86 / 2.49 | 311.7 | −10.0% |
+| `entry-h2c-1` | h2c (1 connection, 32 streams) / 1.1 | 33,537 | +9.6% | 0.84 / 2.48 | 307.5 | −11.2% |
+| `double-h2c-1` | h2c (1 connection) / h2c | 35,858 | +17.2% | 0.82 / 2.32 | 248.7 | −28.2% |
+| `double-h2c-multi` | same as `double-h2c-1` + `EnableMultipleHttp2Connections=true` | 35,093 | +14.7% | 0.83 / 2.42 | 253.2 | −26.9% |
+
+Reading:
+
+- **Ingress h2c alone** gives +7.9%–9.6% RPS / −10.0%–11.2% CPU; 32 connections and one connection with 32 streams are close (single connection slightly ahead, inside noise), so the gain is not just "fewer connections": Kestrel's HTTP/2 parsing/HPACK/stream path replaces the per-request protocol cost of 32 HTTP/1.1 connections. Single-connection also costs slightly less CPU (307.5 vs 311.7 µs).
+- **Upstream h2c alone** gives +6.9% RPS / −4.0% CPU, same direction as section 12's +9.5% / −6.9%, with magnitude varying with host state and rounds.
+- **Dual-hop h2c** is stable in same-round pairs: +17.2% RPS / −28.2% CPU. Approximate multiplication would only be +16.5% RPS / −14% CPU, so the CPU side is super-additive; mechanically both hops drop HTTP/1.1 per-request connection/parsing cost at once. Only same-round deltas versus this run's control are reported, not cross-batch products. Absolute ~36k is still far from direct ~127k and still does not change "not 10×".
+- `EnableMultipleHttp2Connections=true` gives no gain (32 concurrent streams are below the default 100-stream limit of a single connection) and is slightly worse in the same rounds (−1.6% RPS / +1.8% CPU, noise); keep the default `false`.
+- **HttpClient config scan**: the only YARP `HttpClientConfig` setting relevant to cleartext loopback is `EnableMultipleHttp2Connections` (verified neutral); `MaxConnectionsPerServer` is never reached at 32 concurrency; `RequestHeaderEncoding` / `ResponseHeaderEncoding` default to ASCII/Latin1, already the fastest path; `SslProtocols` / `WebProxy` do not apply. Conclusion: leave `ConfigureHttpClient` unchanged and keep HTTP/1.1 as the product default.
+- **Scope**: ingress h2c needs a prior-knowledge-capable client and is for trusted networks only; production HTTP/2 over HTTPS uses ALPN (section 6); upstream h2c needs backend h2c or HTTPS ALPN. Enabling it is only Kestrel endpoint `Protocols=Http2` plus cluster `HttpRequest.Version=2` / `VersionPolicy=RequestVersionExact`; defaults stay as they are.
+
+### 14.2 Route B: remaining per-request cleanup and re-check
+
+- New `GatewayExceptionMiddleware` replaces the async lambda in the host: when downstream completes synchronously it returns the `Task` as-is without an async state machine; synchronous throws and asynchronous faults both become JSON 500, and an already-started response is left alone. Proxy requests are asynchronous anyway, so proxy hot-path allocation is essentially unchanged; this saves a state machine on short-circuit/admin endpoints and synchronous throws, and makes it unit-testable.
+- `ResponseCacheMiddleware` passes straight through when disabled and no longer counts `cacheBypass` (enabled-but-uncacheable still counts; the old code paid an `Interlocked.Increment` per request even while disabled).
+- `CorsMiddleware` no longer reads the `Origin` header when `AllowedOrigins` is empty and caches pre-joined `Allow-Methods` / `Allow-Headers` by array reference (hot reload replaces array instances), removing two `string.Join` allocations per request.
+- Did not add a snapshot "enabled mask / governance dispatcher": after synchronous pass-through each layer is only a few boolean checks, not enough evidence to justify the abstraction.
+- Added a `GatewayExceptionMiddleware` unit test and a disabled-cache counter assertion; **77/77 pass**.
+- End-to-end re-check (old `298cd78` vs current tree, `scripts/feature-ab.ps1 -OldRef 298cd78 -Only control -Rounds 5 -Duration 10 -Warmup 2`): RPS 31,257 → 31,473 (+0.7%), CPU 313.6 → 312.2 µs/req (−0.4%), with per-round signs flipping; inside noise. Route B is hygiene (removing allocations/counters), not a throughput claim; the round's main gain is route A.
+- Stage target: A+B versus same-round control is +17.2% RPS / −28.2% CPU (requires dual-end h2c; ingress-only h2c gives +7.9%–9.6% RPS / −10%–11% CPU, upstream-only +6.9% / −4.0%). The earlier +15%–25% RPS / −10%–20% CPU target is met under dual-end h2c, exceeding on CPU and at the upper edge on RPS; it is still reducing per-request framework/connection cost and does not change the gap to direct or the "not 10×" conclusion. Artifacts: `.artifacts/transport-ab/out/`, `.artifacts/arch-opt/mw-b/out/`.
+
+---
+
+## 15. Conclusions
 
 - The gateway's **fixed cost is ~1 ms P99**, not a throughput killer; in small-packet/high-rate workloads the
   governance pipeline — not YARP — is the limit.
@@ -925,6 +965,13 @@ Phase 2 averaged 13,668 req/s, 6.5% below phase 1, but this is not gateway decay
   A host-side slowdown in the last 30 minutes of phase 2 (gateway CPU 7.2→3.9 cores, CPU/request 470→550 µs,
   with memory/handles/threads flat) pulled the phase-2 mean down 6.5%; the previous 80 steady minutes averaged
   15,011 req/s versus phase 1's 14,699. **Eight-hour scale and the SCM service shape remain uncovered.**
+- **Dual-hop h2c transport (section 14)**: ingress h2c alone +7.9%–9.6% RPS / −10.0%–11.2% CPU;
+  upstream h2c alone +6.9% RPS / −4.0% CPU; dual-hop h2c +17.2% RPS / −28.2% CPU in same-round pairs
+  (better than the ~−14% CPU approximate product). 32 connections and one connection with 32 streams are
+  comparable; `EnableMultipleHttp2Connections` is neutral and stays off by default; it requires client and
+  backend support for h2c or HTTPS ALPN, and defaults are unchanged. Route B (exception middleware,
+  disabled-cache accounting removed, pre-joined CORS headers) passes 77/77 tests and measures
+  +0.7% RPS / −0.4% CPU, inside noise — no throughput claim.
 
 ---
 

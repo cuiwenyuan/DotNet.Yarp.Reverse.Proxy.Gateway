@@ -38,6 +38,7 @@ internal static class Program
         await Run("重试中间件记录额外尝试与预算耗尽", TestRetryCounters);
         await Run("熔断中间件记录失败/快速失败并暴露状态", TestCircuitCounters);
         await Run("未处理异常按 500 计入状态码分布", TestExceptionStatusCode);
+        await Run("全局异常兜底：同步/异步异常均转 JSON 500，同步成功直通", TestGatewayExceptionMiddleware);
         await Run("缓存元数据与响应体同生命周期且过期后可重新写入", TestCacheMetaLifecycle);
         await Run("熔断半开配额与跨代探测结果隔离", TestCircuitHalfOpenGeneration);
         await Run("熔断分桶数量存在硬上限", TestCircuitBucketLimit);
@@ -364,6 +365,18 @@ internal static class Program
         privateRequest.Request.Headers.Authorization = "Bearer token";
         await middleware.Invoke(privateRequest);
         Equal(1L, metrics.GetGovernanceSnapshot().CacheBypassed, "私有请求应计绕过");
+
+        // 关闭态是纯透传：不应累计“绕过”计数，也不应增加任何治理开销。
+        var disabledCalls = 0;
+        var disabled = new ResponseCacheMiddleware(c =>
+        {
+            disabledCalls++;
+            c.Response.StatusCode = StatusCodes.Status200OK;
+            return Task.CompletedTask;
+        }, new CacheOptions { Enabled = false }, cache, metrics);
+        await disabled.Invoke(NewContext("/disabled"));
+        Equal(1, disabledCalls, "关闭缓存时必须继续调用下游");
+        Equal(1L, metrics.GetGovernanceSnapshot().CacheBypassed, "缓存关闭时不应累计绕过计数");
     }
 
     private static async Task TestRetryCounters()
@@ -464,6 +477,45 @@ internal static class Program
         var snapshot = metrics.GetSnapshot();
         Check(snapshot.StatusCodes.TryGetValue(StatusCodes.Status500InternalServerError, out var count) && count == 1,
             "未处理异常应计入 500 而不是 200");
+    }
+
+    private static async Task TestGatewayExceptionMiddleware()
+    {
+        // 1) 下游同步抛出：必须转成 JSON 500。
+        var syncThrow = NewContext("/sync-throw");
+        var syncMw = new GatewayExceptionMiddleware(_ => throw new InvalidOperationException("sync-boom"));
+        await syncMw.Invoke(syncThrow);
+        Equal(StatusCodes.Status500InternalServerError, syncThrow.Response.StatusCode, "同步异常状态码");
+        Equal("application/json", syncThrow.Response.ContentType, "同步异常内容类型");
+        Equal("{\"error\":\"Internal Server Error\"}",
+            Encoding.UTF8.GetString(((MemoryStream)syncThrow.Response.Body).ToArray()), "同步异常响应体");
+
+        // 2) 下游异步失败：同样转 JSON 500。
+        var asyncThrow = NewContext("/async-throw");
+        var asyncMw = new GatewayExceptionMiddleware(_ => Task.FromException(new InvalidOperationException("async-boom")));
+        await asyncMw.Invoke(asyncThrow);
+        Equal(StatusCodes.Status500InternalServerError, asyncThrow.Response.StatusCode, "异步异常状态码");
+        Equal("{\"error\":\"Internal Server Error\"}",
+            Encoding.UTF8.GetString(((MemoryStream)asyncThrow.Response.Body).ToArray()), "异步异常响应体");
+
+        // 3) 同步成功完成：原样返回下游 Task，不进入异常/等待慢路径。
+        var ok = NewContext("/ok");
+        ok.Response.StatusCode = StatusCodes.Status204NoContent;
+        var completed = Task.CompletedTask;
+        var okMw = new GatewayExceptionMiddleware(c => { c.Response.StatusCode = StatusCodes.Status204NoContent; return completed; });
+        var okTask = okMw.Invoke(ok);
+        Check(ReferenceEquals(completed, okTask), "同步完成的 Task 应原样返回");
+        await okTask;
+        Equal(StatusCodes.Status204NoContent, ok.Response.StatusCode, "正常响应不被改写");
+
+        // 4) 响应已开始后异常：无法改写，只记录并安全返回，不抛给宿主。
+        var started = new DefaultHttpContext();
+        started.Response.Body = new MemoryStream();
+        var feature = new TestResponseFeature { HasStarted = true };
+        started.Features.Set<IHttpResponseFeature>(feature);
+        var startedMw = new GatewayExceptionMiddleware(_ => Task.FromException(new InvalidOperationException("late")));
+        await startedMw.Invoke(started);
+        Check(!started.Response.Headers.ContainsKey("Content-Type"), "响应已开始后不得再写 JSON 错误体");
     }
 
     private static async Task TestCacheMetaLifecycle()

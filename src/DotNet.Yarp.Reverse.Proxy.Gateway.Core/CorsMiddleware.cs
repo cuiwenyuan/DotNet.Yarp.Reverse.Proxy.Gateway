@@ -12,6 +12,13 @@ public class CorsMiddleware
     private readonly RequestDelegate _next;
     private readonly CorsOptions _options;
 
+    // 预拼 Allow-Methods / Allow-Headers 头值：旧实现每请求 string.Join 分配两个字符串。
+    // 配置热重载会替换数组实例，因此按数组引用失效；未变化时只做引用比较。
+    private string[] _cachedMethods = Array.Empty<string>();
+    private string[] _cachedHeaders = Array.Empty<string>();
+    private string _allowMethodsHeader = string.Empty;
+    private string _allowHeadersHeader = string.Empty;
+
     public CorsMiddleware(RequestDelegate next, CorsOptions options)
     {
         _next = next;
@@ -21,12 +28,11 @@ public class CorsMiddleware
     public Task Invoke(HttpContext context)
     {
         var allowedOrigins = _options.AllowedOrigins ?? Array.Empty<string>();
-        var requestOrigin = context.Request.Headers.Origin.ToString();
-        string? allowOrigin = null;
+        string? allowOrigin;
 
         if (allowedOrigins.Length == 0)
         {
-            // 空列表 = 放行任意来源；响应与请求 Origin 无关，无需 Vary: Origin。
+            // 空列表 = 放行任意来源；响应与请求 Origin 无关，连 Origin 头都不必读取，也无需 Vary: Origin。
             allowOrigin = "*";
         }
         else
@@ -35,22 +41,21 @@ public class CorsMiddleware
             // 否则共享缓存可能把给 A 源的响应（带/不带 ACAO）复用给 B 源。
             EnsureVaryOrigin(context.Response);
 
-            if (!string.IsNullOrEmpty(requestOrigin)
-                && allowedOrigins.Contains(requestOrigin, StringComparer.OrdinalIgnoreCase))
-            {
-                allowOrigin = requestOrigin;
-            }
+            var requestOrigin = context.Request.Headers.Origin.ToString();
+            allowOrigin = !string.IsNullOrEmpty(requestOrigin)
+                && allowedOrigins.Contains(requestOrigin, StringComparer.OrdinalIgnoreCase)
+                    ? requestOrigin
+                    : null;
         }
 
         // 只有真正允许的来源才下发 CORS 头；不匹配时绝不能写 Access-Control-Allow-Origin: null
         // （字面量 null 是浏览器认可的合法源，会放行 file:// 与沙箱 iframe）。
         if (allowOrigin is not null)
         {
+            EnsureHeaderCache();
             context.Response.Headers.AccessControlAllowOrigin = allowOrigin;
-            context.Response.Headers.AccessControlAllowMethods =
-                string.Join(",", _options.AllowedMethods ?? Array.Empty<string>());
-            context.Response.Headers.AccessControlAllowHeaders =
-                string.Join(",", _options.AllowedHeaders ?? Array.Empty<string>());
+            context.Response.Headers.AccessControlAllowMethods = _allowMethodsHeader;
+            context.Response.Headers.AccessControlAllowHeaders = _allowHeadersHeader;
         }
 
         // 预检请求直接返回 204，不再向后传递（未获允许时无 ACAO，浏览器仍会拒绝）。
@@ -61,6 +66,23 @@ public class CorsMiddleware
         }
 
         return _next(context);
+    }
+
+    private void EnsureHeaderCache()
+    {
+        var methods = _options.AllowedMethods ?? Array.Empty<string>();
+        if (!ReferenceEquals(methods, _cachedMethods))
+        {
+            _cachedMethods = methods;
+            _allowMethodsHeader = string.Join(",", methods);
+        }
+
+        var headers = _options.AllowedHeaders ?? Array.Empty<string>();
+        if (!ReferenceEquals(headers, _cachedHeaders))
+        {
+            _cachedHeaders = headers;
+            _allowHeadersHeader = string.Join(",", headers);
+        }
     }
 
     /// <summary>

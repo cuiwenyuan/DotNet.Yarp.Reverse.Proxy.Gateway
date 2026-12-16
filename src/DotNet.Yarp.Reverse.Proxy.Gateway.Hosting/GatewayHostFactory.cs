@@ -156,24 +156,7 @@ public static class GatewayHostFactory
 
         // (2.55) 全局异常兜底：统一记录异常并返回 JSON 500，避免 Kestrel 裸 500；
         // 放在 Metrics 之内，外层指标中间件仍能看到最终 500 状态码。
-        app.Use(async (context, next) =>
-        {
-            try
-            {
-                await next();
-            }
-            catch (Exception ex)
-            {
-                GatewayLogger.Error($"未处理异常：{context.Request.Method} {context.Request.Path}", ex);
-                if (!context.Response.HasStarted)
-                {
-                    context.Response.Clear();
-                    context.Response.StatusCode = StatusCodes.Status500InternalServerError;
-                    context.Response.ContentType = "application/json";
-                    await context.Response.WriteAsync("{\"error\":\"Internal Server Error\"}");
-                }
-            }
-        });
+        app.UseMiddleware<GatewayExceptionMiddleware>();
 
         // (2.6) 轻量管理端点：/admin/status 返回运行状态 JSON 摘要。
         app.UseGatewayAdmin();

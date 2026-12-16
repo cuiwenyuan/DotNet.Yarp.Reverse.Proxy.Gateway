@@ -818,7 +818,47 @@ powershell -ExecutionPolicy Bypass -File scripts/profile-cpu.ps1
 
 ---
 
-## 14. 结论
+## 14. 传输层 A/B：入口 h2c 与双端 HTTP/2 多路复用（2026-12-16）
+
+第 12 节只验证了上游 h2c（客户端 → 网关仍是 HTTP/1.1）。本节补齐路线 A/B 的第一轮：
+
+- **入口 h2c**：`GatewayBench` 新增 `--h2c`（明文 HTTP/2 prior-knowledge，仅本机/可信回环压测）。每个样本同时校验实际协商的 `httpVersion` 与 `errors=0`，不会把降级成 1.1 的样本当作 h2 结果。
+- **统一入口端点**：在 `scripts/bench.appsettings.json` 基础上为网关增加 Kestrel 端点 8080（HTTP/1.1，control）与 8082（`Protocols=Http2`），其余治理配置不变。
+- **上游 h2c / HttpClient 配置**：只改变体配置，不改产品或默认行为；新增脚本 `scripts/transport-ab.ps1`（6 个变体、5 轮、每轮 8 s + 预热 2 s、32 并发、丢弃第 1 轮、变体顺序按轮次轮转、每个样本重启网关并记录网关进程 CPU µs/req，产物在 `.artifacts/transport-ab/out/`）。
+
+### 14.1 结果
+
+| 变体 | 入口 / 上游 | RPS | ΔRPS | P50 / P99 ms | CPU µs/req | ΔCPU |
+| --- | --- | --- | --- | --- | --- | --- |
+| `h1`（control） | 1.1 / 1.1 | 30,606 | — | 0.95 / 2.68 | 346.4 | — |
+| `upstream-h2c` | 1.1 / h2c | 32,729 | +6.9% | 0.87 / 2.68 | 332.3 | −4.0% |
+| `entry-h2c-32` | h2c（32 连接）/ 1.1 | 33,011 | +7.9% | 0.86 / 2.49 | 311.7 | −10.0% |
+| `entry-h2c-1` | h2c（单连接 32 路）/ 1.1 | 33,537 | +9.6% | 0.84 / 2.48 | 307.5 | −11.2% |
+| `double-h2c-1` | h2c（单连接）/ h2c | 35,858 | +17.2% | 0.82 / 2.32 | 248.7 | −28.2% |
+| `double-h2c-multi` | 同 `double-h2c-1` + `EnableMultipleHttp2Connections=true` | 35,093 | +14.7% | 0.83 / 2.42 | 253.2 | −26.9% |
+
+判读：
+
+- **入口 h2c 单独**就带来 +7.9%–9.6% RPS / −10.0%–11.2% CPU；32 条连接与单连接 32 路吞吐接近（单连接略高，差值在噪声内），说明收益不只是"连接数变少"，而是 Kestrel 的 HTTP/2 解析/HPACK/流路径替代了 32 条 HTTP/1.1 连接的每请求协议开销；单连接还略省 CPU（307.5 vs 311.7 µs）。
+- **上游 h2c 单独** +6.9% RPS / −4.0% CPU，方向与第 12 节的 +9.5% / −6.9% 一致，幅度受宿主机状态与轮次波动影响。
+- **双端 h2c** 在同轮配对下稳定：+17.2% RPS / −28.2% CPU。近似连乘只有约 +16.5% RPS / −14% CPU，CPU 端是超线性；机制上是两跳同时去掉 HTTP/1.1 的每请求连接/解析开销。这里只报相对本轮 control 的同轮变化，不跨批次相乘。绝对吞吐 ~36k 距直连 ~127k 仍远，仍不改变"不是 10 倍"的结论。
+- `EnableMultipleHttp2Connections=true` 无收益（32 路并发低于默认 100 路单连接上限），同轮还略低（−1.6% RPS / +1.8% CPU，噪声量级），保持默认 `false`。
+- **HttpClient 配置扫描**：YARP `HttpClientConfig` 对明文回环真正相关的只有 `EnableMultipleHttp2Connections`（已验证无益）；`MaxConnectionsPerServer` 在 32 并发下未触及上限；`RequestHeaderEncoding` / `ResponseHeaderEncoding` 默认 ASCII/Latin1 已是最快路径；`SslProtocols` / `WebProxy` 不适用于本场景。结论是不改 `ConfigureHttpClient`，产品默认仍为 HTTP/1.1。
+- **适用边界**：入口 h2c 需客户端支持 prior-knowledge，明文仅限可信网络；生产 HTTPS 下 HTTP/2 走 ALPN（见第 6 节）；上游 h2c 需后端支持 h2c 或 HTTPS ALPN。启用方式只是 Kestrel 端点 `Protocols=Http2` 与集群 `HttpRequest.Version=2` / `VersionPolicy=RequestVersionExact`，默认配置不改。
+
+### 14.2 路线 B：剩余的每请求开销清理与复核
+
+- 新增 `GatewayExceptionMiddleware` 取代宿主里的 async lambda：下游同步成功返回时原样返回 `Task`，不建 async 状态机；同步抛出与异步失败都转 JSON 500，响应已开始时不再改写。代理链路本身异步，代理热路径分配基本不变，主要让短路/管理端点与同步报错路径省一层状态机，并便于单测。
+- `ResponseCacheMiddleware` 关闭时直接透传，不再累计 `cacheBypass`（启用但请求不可缓存仍计绕过；旧实现关闭态每请求也要一次 `Interlocked.Increment`）。
+- `CorsMiddleware` 在 `AllowedOrigins` 为空时不再读取 `Origin` 头；`Allow-Methods` / `Allow-Headers` 按数组引用预拼缓存（热重载会替换数组实例），去掉每请求两次 `string.Join` 分配。
+- 未引入"快照式启用掩码/治理分发器"：同步透传后每层只剩几次布尔判断，没有足够证据支撑额外抽象。
+- 新增 `GatewayExceptionMiddleware` 单测与缓存关闭态计数断言，**77/77 通过**。
+- 端到端复核（旧 `298cd78` 对当前工作树，`scripts/feature-ab.ps1 -OldRef 298cd78 -Only control -Rounds 5 -Duration 10 -Warmup 2`）：RPS 31,257 → 31,473（+0.7%），CPU 313.6 → 312.2 µs/req（−0.4%），逐轮有正有负，处在噪声内。B 的收益是去掉分配/计数的整洁性收益，不能宣称吞吐提升；本轮主要收益来自 A。
+- 阶段目标：A+B 在同轮 control 上为 +17.2% RPS / −28.2% CPU（需双端支持 h2c；仅入口 h2c 为 +7.9%–9.6% RPS / −10%–11% CPU，仅上游 h2c 为 +6.9% / −4.0%）。此前设定的 +15%–25% RPS / −10%–20% CPU 在双端 h2c 条件下达到，CPU 超出、RPS 落在上沿；本质仍是减少每请求框架/连接成本，不改变相对直连和"不是 10 倍"的结论。产物：`.artifacts/transport-ab/out/`、`.artifacts/arch-opt/mw-b/out/`。
+
+---
+
+## 15. 结论
 
 - 网关的**固定成本约 1 ms**（P99 增量），不是吞吐杀手；小包高频场景下吞吐受限于治理管线而非 YARP。
 - 默认配置里真正该改的两处已改：**体日志默认关**、**压缩加阈值**。
@@ -837,6 +877,7 @@ powershell -ExecutionPolicy Bypass -File scripts/profile-cpu.ps1
 - **30 分钟短 soak**：2476 万请求零失败、吞吐无衰减、分桶回收 10000 个；WS/句柄呈尖峰回落式震荡，线性斜率略高于 ±20MB/h 门槛（t≈2），只能判定“无持续单向增长”，已由架构改动后的 4 小时复测补强（下一条）；WAF 淘汰与审计追加写由单测覆盖、未包含在该 soak 配置中。
 - **架构级优化（第 12 节）**：中间件同步透传把约 12 层「关闭/放行也要 await」的 async 状态机去掉（旧 `effb97d` → 当前：+11.3% RPS、−13.9% CPU）；上游 h2c 多路复用再带来 +9.5% RPS、−6.9% CPU（两项近似连乘约 +24% RPS / −21% CPU）。方向确认是减少每请求框架/上游连接成本，仍不足以改变「不是 10 倍」的结论；h2c 需后端支持，默认配置不改。
 - **4 小时复测（第 13 节，2026-12-16）**：2.036 亿请求零失败，WorkingSet 118–131 MB、句柄 2903–3099、线程 76–100 均无趋势；限流分桶峰值 10000、换段回收 10000 个，缓存命中 3479 万 / 写入 183 万无越界，日志目录 0 MB。第 2 段末 30 分钟宿主机降速（网关消耗 CPU 7.2→3.9 核、单请求 CPU 470→550 µs，内存/句柄/线程无同步抬升）把 P2 平均吞吐拉低 6.5%；前 80 分钟稳态 15,011 req/s 与第 1 段 14,699 同量级。**8 小时量级与 SCM 服务形态仍未覆盖**。
+- **传输层双端 h2c（第 14 节）**：入口 h2c 单独 +7.9%–9.6% RPS / −10.0%–11.2% CPU；上游 h2c 单独 +6.9% RPS / −4.0% CPU；双端 h2c 同轮配对 +17.2% RPS / −28.2% CPU（高于两端近似连乘的 −14% CPU）。32 连接与单连接 32 路吞吐接近；`EnableMultipleHttp2Connections` 无益保持默认；需客户端/后端支持 h2c 或 HTTPS ALPN，默认配置不改。路线 B（异常兜底改中间件、缓存关闭不计数、CORS 预拼头值）77/77 测试通过，端到端 +0.7% RPS / −0.4% CPU 在噪声内，不宣称吞吐收益。
 
 ---
 
