@@ -819,11 +819,52 @@ Reading: this confirms section 10's diagnosis — the gain comes from cutting pe
 ### 12.3 Verification
 
 - 76/76 unit tests pass; each middleware keeps its original enable/pass/reject/delay/post-accounting semantics (only the synchronous fast path was split out).
-- 3-minute soak smoke (`scripts/soak.ps1 -DurationMinutes 3 -SampleSeconds 30`): 2.69 million requests, 0 failures, no throughput decay, and the phase-2 IP switch evicted all 10,000 idle rate-limit buckets. The four-hour soak rerun is still pending a quiet host.
+- 3-minute soak smoke (`scripts/soak.ps1 -DurationMinutes 3 -SampleSeconds 30`): 2.69 million requests, 0 failures, no throughput decay, and the phase-2 IP switch evicted all 10,000 idle rate-limit buckets. The four-hour rerun was then completed; see section 13.
 
 ---
 
-## 13. Conclusions
+## 13. Four-hour soak rerun (2026-12-16)
+
+After the section 12 changes, the four-hour soak was rerun with the same harness and settings as section 5: `scripts/soak.ps1 -DurationMinutes 240 -SampleSeconds 300 -Phases 2 -OutDir .artifacts/soak-4h`. Concurrency 24, `--xff-pool 20000` / `--query-pool 12000`, two 120-minute phases with disjoint XFF ranges in phase 2, `Core.config` at Warn, and process plus `/metrics` sampling every 300 s.
+
+### 13.1 Results
+
+Together the two bench phases served **203,613,014** requests (`/metrics` counts 203,696,931 including warm-up) with **zero failures**:
+
+| Phase | Duration | Requests | RPS | P50 / P99 ms |
+| --- | --- | --- | --- | --- |
+| 1 | 7200 s | 105,203,034 | 14,611.5 | 1.417 / 6.649 |
+| 2 | 7200 s | 98,409,980 | 13,668.1 | 1.496 / 6.656 |
+
+There were 50 samples (including the start point and the idle gap between phases). Regression uses the 48 points left after dropping the 16:38 start point and the 18:43 phase-gap point; ranges start at 15 minutes when the platform is reached:
+
+| Metric | Steady range | Mean | Full-series regression slope | Reading |
+| --- | --- | --- | --- | --- |
+| WorkingSet | 118.4–131.3 MB | 125.2 MB | +1.32 MB/h (t=3.43) | No within-phase trend: phase 1 15–120 min +1.26 MB/h (t=1.06), phase 2 −1.02 MB/h (t=−1.11); the combined positive slope comes from the difference in phase means (124.0 vs 126.3 MB), not growth within a phase |
+| Private Bytes | 67.9–80.1 MB | 74.5 MB | +1.98 MB/h (t=6.26) | The upper envelope already reached 80.06 MB at 20 min and was 79.57 MB at the end of 4 h; hourly slopes +1.6 → +4.6 → +3.4 → −6.2 MB/h are not monotonic, so this is GC reserved-heap oscillation (not a leak by the 5.3 criterion; per-phase regression t=0.73 / 2.40) |
+| Handles | 2903–3099 | 2993 | +4.5/h (t=0.89) | Entire range lies inside the old 4 h band 2929–3114; no one-way growth |
+| Threads | 76–100 (35 momentarily in the phase gap) | 83.5 | +0.43/h (t=0.59) | Normal thread-pool scaling |
+| Rate-limit buckets | peak 10000 | — | — | Strictly bounded (`MaxIpBuckets=10000`) |
+| Idle eviction | 10000 reclaimed in phase 2 | — | — | `evicted` went 0→10000 before 18:48 and stayed there; all phase-1 buckets were removed |
+| Response cache | 34,794,476 hits / 1,829,490 stores | — | — | Continuous churn within the 2000-entry cap; hits and stores rise monotonically |
+| Log directory | 0 MB | — | — | Nothing written in 4 h at Warn; the 2 GB cap was never exercised |
+
+### 13.2 Throughput and the host slowdown at the end
+
+Phase 2 averaged 13,668 req/s, 6.5% below phase 1, but this is not gateway decay:
+
+- The 17 samples from 18:48 to 20:08 average **15,011 req/s** (phase-1 steady 14,699; +2.1%, inside the single-round noise band).
+- From 20:13 throughput falls in steps 12,042 → 8,136 → 7,153 req/s while gateway CPU consumption drops from 7.2 to 3.9 cores and CPU per request rises from 470–480 µs to 550 µs. That matches a host-side CPU supply/slowdown change (process sampling alone cannot distinguish neighbor contention from frequency/scheduling throttling), not requests becoming heavier through self-queuing.
+- Over the same window WorkingSet (120.4–129.9 MB), handles (2903–3099) and threads (≤100) do not rise. The tail should be treated as a contaminated window and excluded from throughput regression.
+
+### 13.3 Reading and coverage limits
+
+- 4 h / 203.6 million requests / 0 failures: no monotonic growth in WorkingSet, private bytes, handles or threads; buckets strictly bounded with 10,000 reclaimed after the phase switch; the 2000-entry cache and Warn logging stayed within bounds. Same league as the old 2026-12-01 4 h run in section 5 (195 million requests, WS 109–127 MB, handles 2929–3114).
+- Still covers only cleartext HTTP/1.1, loopback backend, console host and 24 concurrency; 8 h scale, SCM service-account shape, TLS/h2, and WAF eviction/audit append (the last two covered by unit tests) remain untested. The `Metrics.IncludePathLabels=true` cardinality bound was verified separately in 5.5.
+
+---
+
+## 14. Conclusions
 
 - The gateway's **fixed cost is ~1 ms P99**, not a throughput killer; in small-packet/high-rate workloads the
   governance pipeline — not YARP — is the limit.
@@ -838,11 +879,11 @@ Reading: this confirms section 10's diagnosis — the gain comes from cutting pe
   gain, but it removes the false-rate-limiting hazard from clock steps.
 - These numbers are the regression baseline for any future performance work — and any such work **must use an
   interleaved A/B; single-run results are not accepted**.
-- Soaks of **40 minutes and four hours** both **found no leak**: working set 110–127 MB with no trend,
+- Soaks of **40 minutes and four hours** (older 2026-12-01 build) both **found no leak**: working set 110–127 MB with no trend,
   handles 2929–3114, rate-limit buckets strictly bounded with 10001 stale buckets evicted after the phase-2
   IP switch, and no throughput decay. The four-hour run served 195 million requests with zero failures;
-  private-bytes hourly slopes alternate sign (GC heap drift, not a leak). **Eight-hour scale and the SCM
-  service shape remain uncovered.**
+  private-bytes hourly slopes alternate sign (GC heap drift, not a leak). The post-architecture 4 h rerun also
+  found no leak; see section 13 and the last bullet below. **Eight-hour scale and the SCM service shape remain uncovered.**
 - **TLS costs only 12.3%** (37.4k → 32.8k) with CPU essentially unchanged, and HTTP/2 wins it back to
   98.5%; single-connection multiplexing carries 32 concurrent streams, so connection count is no longer
   a throughput precondition. Handshake rate, not encryption, is what deserves attention.
@@ -869,15 +910,21 @@ Reading: this confirms section 10's diagnosis — the gain comes from cutting pe
   sections 10 and 11.
 - **The 30-minute short soak** served 24.76 million requests with zero failures, no throughput decay and
   10,000 bucket evictions; WorkingSet/handles oscillated with spikes that fell back, and their regression
-  slopes only slightly exceeded the ±20 MB/h threshold (t≈2). It shows "no sustained one-way growth" but
-  is not a substitute for a four-hour rerun on a quiet host; WAF eviction and audit append are covered by
-  unit tests and were not part of this soak configuration.
+  slopes only slightly exceeded the ±20 MB/h threshold (t≈2). It shows "no sustained one-way growth" and was
+  reinforced by the 4 h rerun after the architecture changes (next two bullets); WAF eviction and audit append
+  are covered by unit tests and were not part of this soak configuration.
 - **Architecture-level optimization (section 12)**: synchronous middleware pass-through removes the async
   state machine from ~12 layers that previously awaited `_next` even when disabled/passing through
   (old `effb97d` → current: +11.3% RPS, −13.9% CPU); upstream h2c multiplexing adds another +9.5% RPS and
   −6.9% CPU (approximate product +24% RPS / −21% CPU). The direction is right — cut per-request
   framework/upstream connection work — but it still does not change the "not 10×" conclusion; h2c requires
   backend support and is not enabled by default.
+- **4 h rerun (section 13, 2026-12-16)**: 203.6 million requests, zero failures; WorkingSet 118–131 MB,
+  handles 2903–3099, threads 76–100 with no trend; rate-limit buckets peaked at 10000 and phase 2 reclaimed
+  10000; 34.79 million cache hits / 1.83 million stores stayed bounded and the log directory stayed at 0 MB.
+  A host-side slowdown in the last 30 minutes of phase 2 (gateway CPU 7.2→3.9 cores, CPU/request 470→550 µs,
+  with memory/handles/threads flat) pulled the phase-2 mean down 6.5%; the previous 80 steady minutes averaged
+  15,011 req/s versus phase 1's 14,699. **Eight-hour scale and the SCM service shape remain uncovered.**
 
 ---
 
