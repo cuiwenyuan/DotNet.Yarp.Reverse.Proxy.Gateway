@@ -16,11 +16,13 @@
   powershell -ExecutionPolicy Bypass -File scripts/soak.ps1
   powershell -ExecutionPolicy Bypass -File scripts/soak.ps1 -DurationMinutes 180 -SampleSeconds 300
   powershell -ExecutionPolicy Bypass -File scripts/soak.ps1 -DurationMinutes 3 -SampleSeconds 30   # 冒烟验证脚本本身
+  powershell -ExecutionPolicy Bypass -File scripts/soak.ps1 -DurationMinutes 480 -SampleSeconds 300 -FirstPhaseMinutes 60   # 8 小时，Phase 2 从第 1 小时开始（1h + 7h）
 #>
 param(
     [int]$DurationMinutes = 45,
     [int]$SampleSeconds = 300,
     [int]$Phases = 2,
+    [int]$FirstPhaseMinutes = 0,   # >0 时第 1 段只跑这么长，其余时长均分给后续段（如 480/60 => 1h + 7h）
     [int]$Concurrency = 24,
     [int]$XffPool = 20000,
     [int]$QueryPool = 12000,
@@ -111,16 +113,31 @@ try {
     $started += $gw
     if (-not (Wait-Health "http://127.0.0.1:$GatewayPort/health")) { throw "gateway did not become healthy" }
 
-    $perPhaseSeconds = [math]::Max(60, [math]::Round($DurationMinutes * 60 / $Phases))
+    # 各段秒数：默认把 DurationMinutes 均分给各段；-FirstPhaseMinutes 让第 1 段提前结束，
+    # 例如 -DurationMinutes 480 -FirstPhaseMinutes 60 => Phase 2 从第 1 小时开始（1h + 7h）。
+    if ($FirstPhaseMinutes -gt 0) {
+        if ($FirstPhaseMinutes -ge $DurationMinutes) {
+            throw "-FirstPhaseMinutes($FirstPhaseMinutes) 必须小于 -DurationMinutes($DurationMinutes)"
+        }
+        $restCount = [math]::Max(1, $Phases - 1)
+        $restSeconds = [math]::Max(60, [math]::Round(($DurationMinutes - $FirstPhaseMinutes) * 60 / $restCount))
+        $phaseSecondsList = @([int]($FirstPhaseMinutes * 60))
+        for ($i = 1; $i -lt $Phases; $i++) { $phaseSecondsList += [int]$restSeconds }
+    } else {
+        $perPhaseSeconds = [math]::Max(60, [math]::Round($DurationMinutes * 60 / $Phases))
+        $phaseSecondsList = @(1..$Phases | ForEach-Object { [int]$perPhaseSeconds })
+    }
+    $phaseDesc = ($phaseSecondsList | ForEach-Object { [math]::Round($_ / 60.0, 1) }) -join " / "
     $csv = Join-Path $OutDir "out/soak-samples.csv"
     $samples = New-Object System.Collections.Generic.List[object]
     $startTime = Get-Date
     $benchResults = @()
 
-    Write-Host "[3/5] start load: $Phases phase(s) x $([math]::Round($perPhaseSeconds/60,1)) min, concurrency $Concurrency, xff-pool $XffPool, query-pool $QueryPool" -ForegroundColor Yellow
+    Write-Host "[3/5] start load: $Phases phase(s): $phaseDesc min, concurrency $Concurrency, xff-pool $XffPool, query-pool $QueryPool" -ForegroundColor Yellow
     Write-Host "      phase 2 uses a disjoint XFF range, so phase-1 buckets should go idle and be evicted." -ForegroundColor DarkGray
 
     for ($phase = 1; $phase -le $Phases; $phase++) {
+        $phaseSeconds = $phaseSecondsList[$phase - 1]
         # 两阶段用互不相交的 IP 段（10.x 里的不同 /8 段）：第 2 阶段开始时，第 1 阶段的桶全部变"冷"，
         # 空闲回收（BucketIdleMinutes）才有机会真正删除条目——这是"只涨不降"能否被证伪的关键。
         $xffBase = ($phase - 1) * 1048576
@@ -133,7 +150,7 @@ try {
             "--url", "http://127.0.0.1:$GatewayPort/api/echo",
             "--mode", "json",
             "--concurrency", $Concurrency,
-            "--duration", $perPhaseSeconds,
+            "--duration", $phaseSeconds,
             "--warmup", 3,
             "--label", "soak-p$phase",
             "--xff-pool", $XffPool,
@@ -142,7 +159,7 @@ try {
             "--out", $benchOut
         ) -PassThru -WindowStyle Hidden
 
-        Write-Host "[4/5] phase $phase/$Phases sampling every ${SampleSeconds}s -> $csv" -ForegroundColor Yellow
+        Write-Host "[4/5] phase $phase/$Phases ($([math]::Round($phaseSeconds/60.0,1)) min) sampling every ${SampleSeconds}s -> $csv" -ForegroundColor Yellow
 
         while (-not $bench.HasExited) {
             $elapsedMin = [math]::Round(((Get-Date) - $startTime).TotalMinutes, 2)
@@ -193,7 +210,7 @@ try {
     $lines = New-Object System.Collections.Generic.List[string]
     $lines.Add("# Soak 结果 $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')")
     $lines.Add("")
-    $lines.Add("- 总时长：$DurationMinutes 分钟（$Phases 段 × $([math]::Round($perPhaseSeconds/60,1)) 分钟），并发 $Concurrency")
+    $lines.Add("- 总时长：$DurationMinutes 分钟（$Phases 段：$phaseDesc 分钟），并发 $Concurrency")
     $lines.Add("- 负载：xf-pool $XffPool（伪造客户端 IP）、query-pool $QueryPool（制造缓存键）")
     $lines.Add("- 采样：每 ${SampleSeconds}s 一次，共 $($samples.Count) 点（稳态分析用后 $($steady.Count) 点）")
     foreach ($r in $benchResults) {
