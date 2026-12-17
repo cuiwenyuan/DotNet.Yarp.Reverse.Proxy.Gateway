@@ -300,7 +300,7 @@ DotNet.Yarp.Reverse.Proxy.Gateway/   # 仓库根（本地工作目录名可能�
 │   ├── upstream-ab.ps1                   # 上游传输 A/B：HTTP/1.1 对 h2c 多路复用交替压测
 │   ├── transport-ab.ps1                  # 传输层 A/B：入口 h2c / 上游 h2c / 双端 h2c 与 HttpClient 配置
 │   ├── profile-cpu.ps1                   # dotnet-trace 调用栈采样：按中间件归因请求线程时间
-│   ├── soak.ps1                          # 长稳压测：内存/句柄/分桶回收采样（默认 45 分钟两阶段）
+│   ├── soak.ps1                          # 长稳压测：内存/句柄/分桶回收采样（默认 45 分钟两阶段；-FirstPhaseMinutes 支持不等长阶段）
 │   ├── tls-benchmark.ps1                 # TLS / HTTP2 压测：自签证书 + 双端点，比明文/TLS/h2 与 CPU
 │   ├── ws-benchmark.ps1                  # WebSocket 压测：往返延迟、握手速率、每连接内存
 │   ├── grpc-benchmark.ps1                # gRPC 压测：手写 stub + 真 h2 trailer，断言状态码来源

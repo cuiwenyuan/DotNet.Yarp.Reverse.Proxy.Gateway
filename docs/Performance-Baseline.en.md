@@ -936,7 +936,39 @@ Conclusion: the 1-hour preflight shows no leak signs and no host slowdown, so th
 
 ---
 
-## 16. Conclusions
+## 16. Eight-hour soak rerun: 1 hour + 7 hours (2026-12-17)
+
+Ran the full eight hours of active load with "phase 2 starting at hour 1":
+
+`scripts/soak.ps1 -DurationMinutes 480 -SampleSeconds 300 -Phases 2 -FirstPhaseMinutes 60 -OutDir .artifacts/soak-8h` (`-FirstPhaseMinutes` was added to support unequal phases, commit `2b05276`; validated first with a 1 min + 2 min smoke run). Phase 1 is 60 minutes, phase 2 is 420 minutes; concurrency 24, `--xff-pool 20000` / `--query-pool 12000`, Warn log level, build `d3e0160`, sampling every 300 s, 98 points (13 + 85). Because of the sampling loop's `Start-Sleep`, the script idles for 5 extra minutes between phases (no load; wall clock 485.2 minutes, active load 480 minutes); the gap is excluded from throughput, and phase 2 uses a disjoint XFF range.
+
+### 16.1 Throughput and host state
+
+- **436,089,523 requests (~436 million), 0 failures**: phase 1 served 53,425,093 (14,840 req/s, P50 1.41 / P99 6.53 ms), phase 2 served 382,664,430 (15,185 req/s, P50 1.379 / P99 6.449 ms).
+- No host slowdown at any point: every 5-minute interval shows **7.0–7.3 cores** and **467–488 µs/req**. Interval averages: phase 1 7.09 cores / 477.7 µs, phase 2 7.18 cores / 472.8 µs (none of the late-phase drop to 3.9 cores seen in the section 13 four-hour rerun).
+- Phase 2 interval mean 15,182 req/s is 2.4% above phase 1's 14,831; per-5-minute intervals ranged 14,531–15,433. CPU per request and P50/P99 are slightly lower, consistent with a warmer steady state after warm-up rather than decay.
+- The single largest latency is P2 `max=543.27 ms` while P99 stays at 6.449 ms; it lines up with the one-sample WorkingSet/private-bytes bump at 12:40:18 (see 16.2).
+
+### 16.2 Memory, handles and threads
+
+- Full steady-state linear slopes (5–485 min, n=97): WorkingSet **+0.24 MB/h (t=1.24)**, Private Bytes **+0.53 MB/h (t=2.76)**, handles **+2.84/h (t=1.23)**, threads +1.0/h (t=2.96). The t values are high only because of the many points and low noise; absolute slopes are far below the operating range, and hourly slopes flip sign.
+- Steady ranges: WorkingSet 108.3–141.6 MB (mean 123.7); Private Bytes 58.0–89.7 MB (mean 73.0); handles 2913–3172 (mean 3000); threads 73–101 (mean 83; the 35 at the phase switch is the load-client handover transient).
+- Phase 2 hourly slopes (WS / Priv, MB/h): +12.0/+12.7, −0.5/+0.6, +11.1/+10.9, −6.1/−2.9, +2.5/+2.5, −7.4/−7.5, −0.4/−0.3 — a GC-heap sawtooth with alternating sign and no monotonic growth. Handles per hour: +99.8, +43.6, +54.6, +37.0, −100.7, −32.3, −54.6, also reclaim-style oscillation.
+- One larger sample: 12:40:18 WorkingSet 141.61 MB / private 89.71 MB, back to 126.27 / 74.29 MB five minutes later; that interval's CPU was a normal 470.5 µs/req with stable handles, so it is a single GC high point, not a trend.
+- Same league as the older 4 h run (WS 118–131 MB, handles 2903–3099, threads 76–100); eight hours shows no new step up.
+
+### 16.3 Reservoirs, reclamation and limits
+
+- Rate-limit buckets: peak 10000 (cap 10000); phase 1 `evicted=0`, phase 2 with the disjoint XFF range brought cumulative `evicted=10000`, reclaiming all idle buckets; `rejected=0`.
+- Cache: cumulative 73,848,711 hits and 2,719,641 stores (`MaxCacheEntries=2000`, continuous eviction), bounded.
+- Log directory 0 MB with no files under `Log/` (Warn level). Backend WorkingSet 59.3–61.6 MB, handles 357–499, threads 12–27, normal.
+- Coverage limits: still only cleartext HTTP/1.1, loopback backend, console host and 24 concurrency; the SCM service-account shape and WAF eviction/audit append (covered by unit tests) are still not part of this soak.
+
+Conclusion: 8 hours / 436 million requests with zero failures, no leak trend in memory, handles or threads, reservoirs and log bounds behaving; compared with the 4 h rerun only the duration increased and nothing new appeared. Artifacts: `.artifacts/soak-8h/out/`.
+
+---
+
+## 17. Conclusions
 
 - The gateway's **fixed cost is ~1 ms P99**, not a throughput killer; in small-packet/high-rate workloads the
   governance pipeline — not YARP — is the limit.
@@ -955,7 +987,7 @@ Conclusion: the 1-hour preflight shows no leak signs and no host slowdown, so th
   handles 2929–3114, rate-limit buckets strictly bounded with 10001 stale buckets evicted after the phase-2
   IP switch, and no throughput decay. The four-hour run served 195 million requests with zero failures;
   private-bytes hourly slopes alternate sign (GC heap drift, not a leak). The post-architecture 4 h rerun also
-  found no leak; see section 13 and the last bullet below. **Eight-hour scale and the SCM service shape remain uncovered.**
+  found no leak; see section 13 and the last bullet below; the eight-hour soak was then done in section 16. **The SCM service shape remains uncovered.**
 - **TLS costs only 12.3%** (37.4k → 32.8k) with CPU essentially unchanged, and HTTP/2 wins it back to
   98.5%; single-connection multiplexing carries 32 concurrent streams, so connection count is no longer
   a throughput precondition. Handshake rate, not encryption, is what deserves attention.
@@ -996,7 +1028,7 @@ Conclusion: the 1-hour preflight shows no leak signs and no host slowdown, so th
   10000; 34.79 million cache hits / 1.83 million stores stayed bounded and the log directory stayed at 0 MB.
   A host-side slowdown in the last 30 minutes of phase 2 (gateway CPU 7.2→3.9 cores, CPU/request 470→550 µs,
   with memory/handles/threads flat) pulled the phase-2 mean down 6.5%; the previous 80 steady minutes averaged
-  15,011 req/s versus phase 1's 14,699. **Eight-hour scale and the SCM service shape remain uncovered.**
+  15,011 req/s versus phase 1's 14,699. The eight-hour scale was then covered in section 16; **the SCM service shape remains uncovered.**
 - **Dual-hop h2c transport (section 14)**: ingress h2c alone +7.9%–9.6% RPS / −10.0%–11.2% CPU;
   upstream h2c alone +6.9% RPS / −4.0% CPU; dual-hop h2c +17.2% RPS / −28.2% CPU in same-round pairs
   (better than the ~−14% CPU approximate product). 32 connections and one connection with 32 streams are
@@ -1009,6 +1041,13 @@ Conclusion: the 1-hour preflight shows no leak signs and no host slowdown, so th
   WorkingSet 115.8–135.1 MB, handles 2846–3093, threads 75–101 with no within-phase one-way trend;
   10,000 buckets reclaimed at the phase switch; 9.27 million cache hits / 354k stores; log directory
   0 MB. Conditions are in place to run the full eight hours; the preflight does not replace it.
+- **Eight-hour soak (section 16, 2026-12-17)**: 1 h + 7 h (`-FirstPhaseMinutes 60`), **436 million
+  requests with zero failures**, 14,840 / 15,185 req/s, no host slowdown at any point (7.0–7.3 cores,
+  467–488 µs/request); WorkingSet 108.3–141.6 MB, Private Bytes 58.0–89.7 MB, handles 2913–3172,
+  threads 73–101; full-run slopes +0.24 MB/h (t=1.24) / handles +2.84/h (t=1.23), hourly slopes flipping
+  sign as GC/reclaim oscillation; phase switch reclaimed 10,000 buckets; 73.85 million cache hits /
+  2.72 million stores; log directory 0 MB. Same league as the 4 h run, no leak. **The SCM service
+  shape remains uncovered.**
 
 ---
 

@@ -322,7 +322,7 @@ DotNet.Yarp.Reverse.Proxy.Gateway/   # Repo root (local work dir may be named Do
 │   ├── upstream-ab.ps1                   # Upstream transport A/B: HTTP/1.1 vs h2c multiplexing, interleaved
 │   ├── transport-ab.ps1                  # Transport A/B: ingress h2c / upstream h2c / dual-hop h2c and HttpClient config
 │   ├── profile-cpu.ps1                   # dotnet-trace sampling: attribute request thread time to middleware
-│   ├── soak.ps1                          # Soak test: samples memory/handles/bucket eviction
+│   ├── soak.ps1                          # Soak test: samples memory/handles/bucket eviction (default 45 min, two phases; -FirstPhaseMinutes for unequal phases)
 │   ├── tls-benchmark.ps1                 # TLS / HTTP2 benchmark: self-signed cert, dual endpoints, CPU too
 │   ├── ws-benchmark.ps1                  # WebSocket benchmark: round-trip latency, handshake rate, per-connection memory
 │   ├── grpc-benchmark.ps1                # gRPC benchmark: hand-written stubs, real h2 trailers, status-source assertions
