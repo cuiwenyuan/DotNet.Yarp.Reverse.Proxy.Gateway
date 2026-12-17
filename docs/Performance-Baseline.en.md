@@ -904,7 +904,39 @@ Reading:
 
 ---
 
-## 15. Conclusions
+## 15. Eight-hour soak preflight: 1-hour check (night of 2026-12-16 to early 2026-12-17)
+
+Before committing to the full eight-hour soak, the same `scripts/soak.ps1` was run for 60 minutes (2 phases × 30 minutes, 62 samples at 60 s, concurrency 24, `--xff-pool 20000`, `--query-pool 12000`, Warn log level, build `d3e0160`, `soak.appsettings.json`) as a preflight, to confirm the post-architecture-optimization build and host show no early drift.
+
+### 15.1 Throughput and host state
+
+- **52,397,810 requests (~52.4 million), 0 failures**: phase 1 served 26,255,025 (14,586 req/s, P50 1.418 / P99 6.534 ms), phase 2 served 26,142,785 (14,524 req/s, P50 1.421 / P99 6.541 ms) — the two phases match.
+- The host stayed stable throughout: the gateway process held **7.0–7.2 cores** and **480–493 µs/request**, with none of the slowdown seen at the end of section 13; per-5-minute throughput ranged 14,249–14,806 req/s.
+- Steady-state basis: the first 5 minutes of warm-up and the phase boundary (start of phase 2) are excluded from slopes.
+
+### 15.2 Steady-state slopes
+
+| Metric | Steady range | Phase 1, 5–30 min | Phase 2, 35–61 min | Reading |
+| --- | --- | --- | --- | --- |
+| WorkingSet | 115.8–135.1 MB | +10.3 MB/h (t=1.41) | −2.0 MB/h (t=−0.59) | Opposite signs; no one-way trend |
+| Private Bytes | 64.2–84.2 MB | +7.9 MB/h (t=1.03) | −3.3 MB/h (t=−0.92) | Sawtooth GC retained heap |
+| Handles | 2846–3093 | +43.6/h (t=0.60) | +106.7/h (t=1.92, sawtooth) | Around the historical 2903–3099 band, no sustained rise |
+| Threads | 75–101 | −9.4/h (t=−1.09) | +15.8/h (t=2.45, sawtooth) | No one-way growth; transient 36 at phase switch |
+
+- Pooled across both phases (5–61 min), the end-to-end WorkingSet slope is +4.5 MB/h (t=2.36), caused by the difference in phase means (120.1 vs 122.4 MB) rather than within-phase growth; handles are −0.2/h over the run (t≈0).
+- The auto-generated table in `soak-summary.md` fits from "skip the first 2 points", including the start-up ramp and phase boundary, so it reads high (WorkingSet +10.58 MB/h, handles +50.75/h). Use the per-segment steady slopes above for reading.
+
+### 15.3 Reservoirs and reclamation
+
+- Rate-limit buckets peaked at 10000 (cap 10000); phase 1 had `evicted=0`, and phase 2's disjoint XFF range brought cumulative `evicted` to 10000 — idle reclamation works.
+- Cache hits 9,271,715, stores 353,787 (above `MaxCacheEntries=2000`, continuous eviction); `rejected=0`.
+- Log directory 0 MB (Warn level); backend WorkingSet 59.1–60.0 MB.
+
+Conclusion: the 1-hour preflight shows no leak signs and no host slowdown, so the full eight-hour run can proceed; the preflight itself does not replace it. Artifacts: `.artifacts/soak-8h-preflight/out/`.
+
+---
+
+## 16. Conclusions
 
 - The gateway's **fixed cost is ~1 ms P99**, not a throughput killer; in small-packet/high-rate workloads the
   governance pipeline — not YARP — is the limit.
@@ -972,6 +1004,11 @@ Reading:
   backend support for h2c or HTTPS ALPN, and defaults are unchanged. Route B (exception middleware,
   disabled-cache accounting removed, pre-joined CORS headers) passes 77/77 tests and measures
   +0.7% RPS / −0.4% CPU, inside noise — no throughput claim.
+- **Eight-hour soak preflight (section 15, 2026-12-17)**: 1 hour / 2 phases, 52.4 million requests with
+  zero failures, 14,586 / 14,524 req/s, host steady throughout (7.0–7.2 cores, 480–493 µs/request);
+  WorkingSet 115.8–135.1 MB, handles 2846–3093, threads 75–101 with no within-phase one-way trend;
+  10,000 buckets reclaimed at the phase switch; 9.27 million cache hits / 354k stores; log directory
+  0 MB. Conditions are in place to run the full eight hours; the preflight does not replace it.
 
 ---
 
